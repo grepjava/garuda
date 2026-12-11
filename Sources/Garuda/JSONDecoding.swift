@@ -27,18 +27,34 @@ extension JSONCoder {
     static func decode<T: Decodable>(_ type: T.Type, from base: UnsafePointer<UInt8>?,
                                      count: Int) throws -> T {
         guard let base, count > 0 else { throw JSONError.syntax(offset: 0) }
-        // Proved to be JSON before any of it is read, so that a malformed
-        // document fails the same way whether or not the type reads that far.
-        // Both paths below are proved the same way, and the scan is free: a
-        // pass over a small body did not show against the reading.
+        // Fast path: types with `JSONReadable` validate and decode in a single pass.
+        if let value = try JSONFastPath.read(T.self, from: base, count: count) { return value }
+        return try decodeCodable(type, from: base, count: count)
+    }
+
+    @usableFromInline
+    static func decodePrepared<T: Decodable>(_ type: T.Type,
+                                             fastReader: (any JSONReadable.Type)?,
+                                             from bytes: Span<UInt8>) throws -> T {
+        try bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress, buf.count > 0 else {
+                throw JSONError.syntax(offset: 0)
+            }
+            if let fastReader {
+                return try JSONFastPath.read(T.self, using: fastReader, from: base, count: buf.count)
+            }
+            return try decodeCodable(type, from: base, count: buf.count)
+        }
+    }
+
+    @inline(never)
+    static func decodeCodable<T: Decodable>(_ type: T.Type, from base: UnsafePointer<UInt8>,
+                                            count: Int) throws -> T {
         var scanner = JSONScanner(base: base, count: count)
         try scanner.skipValue()
         let end = scanner.index
         scanner.skipWhitespace()
         guard scanner.index == count else { throw JSONError.trailingBytes(offset: end) }
-        // A type with a reader of its own reads itself: no containers, no
-        // metadata, a quarter of the time. JSONFastPath.swift.
-        if let value = try JSONFastPath.read(T.self, from: base, count: count) { return value }
         var start = JSONScanner(base: base, count: count)
         start.skipWhitespace()
         return try T(from: JSONDecoding(base: base, count: count, valueIndex: start.index,

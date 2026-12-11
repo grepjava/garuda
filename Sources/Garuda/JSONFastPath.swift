@@ -5,14 +5,9 @@
 // `JSON(receipt)` are written the same whether `Order` has a reader of its
 // own or not; the coder asks, once per type, and takes whichever path the
 // type has.
-//
-// Asking costs about half a microsecond -- a conformance lookup is not the
-// table read it sounds like -- so the answer is remembered. What is
-// remembered is the conformance itself and not just a yes or no, because
-// calling through it is what the fast path needs, and a second lookup would
-// undo the saving. Dispatching this way costs about 0.2 microseconds against
-// the 3.5 it saves.
 //===----------------------------------------------------------------------===//
+
+import VegaWire
 
 enum JSONFastPath {
     /// The reader a type has, or none, by type.
@@ -26,50 +21,83 @@ enum JSONFastPath {
         readers.value(for: type)
     }
 
+    /// The type's own writer, or nil where it has none.
+    static func writer(for type: Any.Type) -> (any JSONWritable.Type)? {
+        writers.value(for: type)
+    }
+
     /// The bytes `value` writes for itself, or nil for Codable to write it.
     static func bytes(_ value: some Any) throws -> [UInt8]? {
         var output = JSONOutput()
         return try write(value, into: &output) ? output.bytes : nil
     }
 
-    /// Reads `T` with its own reader, or returns nil for Codable to read it.
+    /// Reads `T` with its own reader (single-pass), or returns nil for Codable to read it.
     static func read<T>(_ type: T.Type, from base: UnsafePointer<UInt8>, count: Int) throws -> T? {
         guard let reader = reader(for: T.self) else { return nil }
-        return (try reader.decodeJSON(from: base, count: count) as! T)
+        return try read(T.self, using: reader, from: base, count: count)
+    }
+
+    /// Reads `T` using a pre-resolved reader conformance (zero `TypeTable` lookup).
+    @inline(__always)
+    static func read<T>(_ type: T.Type, using reader: any JSONReadable.Type,
+                        from base: UnsafePointer<UInt8>, count: Int) throws -> T {
+        try withUnsafeTemporaryAllocation(of: T.self, capacity: 1) { slot in
+            try reader.decodeJSON(from: base, count: count, into: UnsafeMutableRawPointer(slot.baseAddress!))
+            return slot.baseAddress!.move()
+        }
     }
 
     /// Writes `value` into `output` with its own writer, or answers false
-    /// for Codable to write it. The buffer belongs to the caller: a
-    /// connection keeps one for every answer it writes, and nothing is
-    /// shared between threads.
+    /// for Codable to write it.
     static func write<T>(_ value: T, into output: inout JSONOutput) throws -> Bool {
         guard let writer = writers.value(for: T.self) else { return false }
+        try write(value, using: writer, into: &output)
+        return true
+    }
+
+    /// Writes `value` directly into a `ByteBuffer` using its own writer,
+    /// returning false if the type has no `JSONWritable` conformance.
+    static func write<T>(_ value: T, into buffer: UnsafeMutablePointer<ByteBuffer>) throws -> Bool {
+        guard let writer = writers.value(for: T.self) else { return false }
+        try write(value, using: writer, into: buffer)
+        return true
+    }
+
+    /// Writes `value` directly into a `ByteBuffer` using a pre-resolved writer
+    /// conformance (zero `TypeTable` lookup, zero intermediate copy).
+    @inline(__always)
+    static func write<T>(_ value: T, using writer: any JSONWritable.Type,
+                         into buffer: UnsafeMutablePointer<ByteBuffer>) throws {
+        var output = JSONOutput(borrowing: buffer)
+        let savedOffset = buffer.pointee.writerOffset
+        withUnsafePointer(to: value) { writer.writeJSON(at: UnsafeRawPointer($0), into: &output) }
+        if let problem = output.problem {
+            buffer.pointee.truncate(to: savedOffset)
+            throw problem
+        }
+    }
+
+    /// Writes `value` into `output` using a pre-resolved writer conformance.
+    @inline(__always)
+    static func write<T>(_ value: T, using writer: any JSONWritable.Type,
+                         into output: inout JSONOutput) throws {
         output.reset()
         withUnsafePointer(to: value) { writer.writeJSON(at: UnsafeRawPointer($0), into: &output) }
-        // A value that is not JSON -- an infinite Double -- is the handler's
-        // mistake, and is refused rather than sent, as through Codable.
         if let problem = output.problem { throw problem }
-        return true
     }
 }
 
 extension JSONWritable {
-    /// Writes the value at `p`, which is one of these. Static, so that it
-    /// can be called on the conformance the table holds, with no cast of
-    /// the value to the protocol.
     fileprivate static func writeJSON(at p: UnsafeRawPointer, into output: inout JSONOutput) {
         p.assumingMemoryBound(to: Self.self).pointee.write(json: &output)
     }
 }
 
 extension JSONReadable {
-    /// Reads one of these from a whole document. Static, so that it can be
-    /// called on the conformance the cache holds.
-    ///
-    /// The document was proved to be JSON by whoever called in, so this takes
-    /// the entry point that does not scan it again.
     fileprivate static func decodeJSON(from base: UnsafePointer<UInt8>,
-                                       count: Int) throws -> Self {
-        try JSONReader.decodeValidated(Self.self, from: base, count: count)
+                                       count: Int, into destination: UnsafeMutableRawPointer) throws {
+        destination.assumingMemoryBound(to: Self.self).initialize(
+            to: try JSONReader.decodeSinglePass(Self.self, from: base, count: count))
     }
 }

@@ -155,9 +155,6 @@ final class ServerFields: Sendable {
 
 /// Output past this is flushed even in the middle of a pipelined batch.
 let outputFlushThreshold = 64 * 1024
-/// A body this large is written from the response's own buffer rather than
-/// copied behind the head.
-let separateBodyThreshold = 16 * 1024
 /// An answer this large, given as an array, is held rather than copied
 /// (`Exchange.heldBody`): it is sent apart from its head either way.
 let heldBodyMinimum = outputFlushThreshold
@@ -212,9 +209,8 @@ func serveHTTP1<S: AsyncReader & AsyncWriter & ~Copyable>(
     if x.pointee.site != nil || limits.site != nil { x.pointee.site = limits.site }
     x.pointee.compress = limits.compress
     x.pointee.compressMinimum = limits.compressMinimum
-    // Held where a streamed body's writes can reach it while the handler
-    // writing it runs (StreamingResponse.swift).
-    let held = UnsafeMutablePointer<S>.allocate(capacity: 1)
+    // Held inside the pooled ConnectionParts slot (zero per-connection malloc/free).
+    let held = parts.pointee.borrowStreamSlot(for: S.self)
     held.initialize(to: stream)
     x.pointee.link = .http1(HeldStream(pointer: UnsafeMutableRawPointer(held), writer: writer ?? HeldWriter<S>.self),
                             parts, StreamLimits(limits))
@@ -227,9 +223,7 @@ func serveHTTP1<S: AsyncReader & AsyncWriter & ~Copyable>(
         upgrade = x.pointee.upgrade
         x.pointee.upgrade = nil
     }
-    let back = held.move()
-    held.deallocate()
-    return back
+    return held.move()
 }
 
 struct HTTP1Client: ~Copyable {
@@ -333,7 +327,7 @@ struct HTTP1Client: ~Copyable {
         if observing { x.pointee.started = monotonicNanos() }
 
         streamed?.attach(true)
-        await dispatch(app, matched: matched)
+        await dispatchInline(x, app, matched: matched, observing: observing)
         if let body = streamed {
             body.attach(false)
             // The next request starts where the body ended. A body the
@@ -375,14 +369,25 @@ struct HTTP1Client: ~Copyable {
             if largeBody > 0 {
                 let count = largeBody
                 largeBody = 0
-                try await flush(stream)
-                // A held array stays the exchange's, unchanged, until the
-                // next request's reset: its storage is where it was.
+                batched = 0
+                let pending = parts.pointee.output.readableBytes
+                let headBytes = pending > 0
+                    ? UnsafeRawBufferPointer(start: parts.pointee.output.readPointer, count: pending)
+                    : UnsafeRawBufferPointer(start: nil, count: 0)
                 let base = x.pointee.heldBody.map { held in held.withUnsafeBytes { $0.baseAddress! } }
                     ?? UnsafeRawPointer(x.pointee.responseBody.readPointer)
-                let body = UnsafeRawBufferPointer(start: base, count: count)
+                let bodyBytes = UnsafeRawBufferPointer(start: base, count: count)
                 try await Runtime.withWriteStallTimeout(for: limits.writeTimeout) { () async throws(IOError) in
-                    try await stream.write(body)
+                    if headBytes.count > 0 {
+                        try await stream.write(headBytes, bodyBytes)
+                    } else {
+                        try await stream.write(bodyBytes)
+                    }
+                }
+                if parts.pointee.output.allocatedCapacity > max(limits.readBufferSize * 8, 128 * 1024) {
+                    parts.pointee.output.destroy()
+                } else {
+                    parts.pointee.output.clear()
                 }
             }
         }
@@ -453,7 +458,7 @@ struct HTTP1Client: ~Copyable {
                 }
             } else {
                 makeRoom(for: limits.maxHeadSize)
-                if available == 0 {
+                if available == 0 && limits.requestStart {
                     n = try await readArrival(stream, parts, timeout: timeout)
                 } else {
                     n = try await Runtime.withIOTimeout(for: timeout) { () async throws(IOError) -> Int in
@@ -469,6 +474,7 @@ struct HTTP1Client: ~Copyable {
     /// bytes read, 0 at the end of the stream, or nil once `held` has passed
     /// and the wait goes on in `receiveIdle`. When `held` is the whole
     /// `timeout`, its passing throws `.timedOut`.
+    @inline(__always)
     mutating func readHeld<S: AsyncReader & ~Copyable>(
         _ stream: borrowing S, for held: Duration, timeout: Duration
     ) async throws(IOError) -> Int? {
@@ -591,9 +597,15 @@ struct HTTP1Client: ~Copyable {
                     try await sendContinueIfAsked(stream)
                     asked = true
                 }
-                // The raw chunks read so far are decoded; only what is still
-                // undecoded needs to stay, but the head ahead of it does too.
+                // Discard bytes before `start` and already-decoded raw chunk bytes
+                // between `headEnd` and `at`, keeping only the request head and
+                // undecoded trailing bytes so peak memory stays 1x instead of 2x.
                 compact()
+                let headEnd = x.pointee.head.headEnd
+                if at > headEnd {
+                    parts.pointee.input.removeSubrange(from: headEnd, count: at &- headEnd)
+                    at = headEnd
+                }
                 if parts.pointee.input.spareCapacity < 4096 { parts.pointee.input.reserveCapacity(parts.pointee.input.capacity * 2) }
                 let n = try await Runtime.withIOTimeout(for: limits.bodyTimeout) { () async throws(IOError) -> Int in
                     try await stream.read(into: &parts.pointee.input)
@@ -714,7 +726,7 @@ struct HTTP1Client: ~Copyable {
         try await Runtime.withWriteStallTimeout(for: limits.writeTimeout) { () async throws(IOError) in
             try await stream.write(bytes)
         }
-        if parts.pointee.output.allocatedCapacity > limits.readBufferSize * 4 {
+        if parts.pointee.output.allocatedCapacity > max(limits.readBufferSize * 8, 128 * 1024) {
             // One large answer -- a streamed body goes out of this buffer --
             // does not keep an oversized buffer on the connection, as Garuda
             // 1's did not: kept on each of many connections, it is memory the
@@ -767,11 +779,14 @@ func writeHTTP1Head(_ x: UnsafeMutablePointer<Exchange>, _ parts: UnsafeMutableP
         parts.pointee.output.write(x.pointee.requestID.readableSpan)
         parts.pointee.output.writeCRLF()
     }
+    let hasManaged = !kinds.intersection([.contentLength, .transferEncoding, .connection]).isEmpty
     x.pointee.forEachResponseHeader { name, value in
-        let kind = HTTPResponseWriter.classify(name)
-        // The server frames the message and manages the connection.
-        if kind == .contentLength || kind == .transferEncoding || kind == .connection { return }
-        _ = HTTPResponseWriter.writeHeader(&parts.pointee.output, name: name, value: value)
+        if hasManaged {
+            let kind = HTTPResponseWriter.classify(name)
+            // The server frames the message and manages the connection.
+            if kind == .contentLength || kind == .transferEncoding || kind == .connection { return }
+        }
+        HTTPResponseWriter.writeValidatedHeader(&parts.pointee.output, name: name, value: value)
     }
     switch framing {
     case .length(let count): HTTPResponseWriter.writeContentLength(&parts.pointee.output, count)

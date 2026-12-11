@@ -30,8 +30,12 @@ import Vega
 
 /// What each route's handler costs, as the connections measure it.
 final class RouteCosts: @unchecked Sendable {
+    /// 8 UInt64s = 64 bytes per route, preventing false sharing between
+    /// adjacent routes' smoothed averages across worker cores.
+    private static let averageStride = 8
+
     let count: Int
-    /// Smoothed thread-hold time, in nanoseconds.
+    /// Smoothed thread-hold time, in nanoseconds, cache-line padded per route.
     private let average: UnsafeMutablePointer<Atomic<UInt64>>
     /// Registered through `app.heavy`.
     private let declared: [Bool]
@@ -63,10 +67,11 @@ final class RouteCosts: @unchecked Sendable {
         count = declared.count
         self.declared = declared
         self.names = names
-        average = .allocate(capacity: max(1, count))
-        for i in 0..<max(1, count) { (average + i).initialize(to: Atomic(0)) }
-        quiet = .allocate(capacity: max(1, count))
-        for i in 0..<max(1, count) { (quiet + i).initialize(to: Atomic(0)) }
+        let slots = max(1, count)
+        average = .allocate(capacity: slots * Self.averageStride)
+        for i in 0..<(slots * Self.averageStride) { (average + i).initialize(to: Atomic(0)) }
+        quiet = .allocate(capacity: slots)
+        for i in 0..<slots { (quiet + i).initialize(to: Atomic(0)) }
     }
 
     deinit {
@@ -74,9 +79,10 @@ final class RouteCosts: @unchecked Sendable {
             coreLoad.deinitialize(count: Self.coreSlots)
             coreLoad.deallocate()
         }
-        average.deinitialize(count: max(1, count))
+        let slots = max(1, count)
+        average.deinitialize(count: slots * Self.averageStride)
         average.deallocate()
-        quiet.deinitialize(count: max(1, count))
+        quiet.deinitialize(count: slots)
         quiet.deallocate()
     }
 
@@ -88,6 +94,12 @@ final class RouteCosts: @unchecked Sendable {
     func neverSuspends(_ index: Int) -> Bool {
         let n = quiet[index].load(ordering: .relaxed)
         return n >= RouteCosts.steadyRuns && n != RouteCosts.suspends
+    }
+
+    /// Whether route `index` has been observed to suspend on I/O or streaming.
+    @inline(__always)
+    func isSuspending(_ index: Int) -> Bool {
+        quiet[index].load(ordering: .relaxed) == RouteCosts.suspends
     }
 
     /// Notes whether a run of route `index`, middleware and all, suspended:
@@ -106,15 +118,18 @@ final class RouteCosts: @unchecked Sendable {
     }
 
     /// Notes that route `index` waits, whatever its runs have shown: it
-    /// streams its answer.
+    /// streams its answer or suspended during dispatch.
+    @inline(__always)
     func markSuspends(_ index: Int) {
-        quiet[index].store(RouteCosts.suspends, ordering: .relaxed)
+        if quiet[index].load(ordering: .relaxed) != RouteCosts.suspends {
+            quiet[index].store(RouteCosts.suspends, ordering: .relaxed)
+        }
     }
 
     /// Whether route `index` runs in the heavy lane.
     @inline(__always)
     func isHeavy(_ index: Int) -> Bool {
-        declared[index] || average[index].load(ordering: .relaxed) > thresholdNanos
+        declared[index] || average[index &* Self.averageStride].load(ordering: .relaxed) > thresholdNanos
     }
 
     /// Readies the lane for a shard of `threads` threads on `cores` physical
@@ -131,31 +146,30 @@ final class RouteCosts: @unchecked Sendable {
         }
     }
 
-    /// With a lane permit held, before a heavy handler runs: spreads heavy
-    /// handlers over the shard's physical cores. Two on the hyperthreads of
-    /// one core run at about half speed each, and leave the quick requests
-    /// one core fewer than one on each core does: on the `skew` workload,
-    /// 84k quick requests a second against 120k. So while a heavy handler
-    /// already runs on the caller's core and some core runs none, the caller
-    /// moves to whichever worker is free next, a few times at most; then it
-    /// is counted on the core it is on. The permit's next waiter resumes
-    /// where the permit was released, on a core `releaseCore` has just
-    /// freed, so once spread they stay spread without moving again.
-    /// Returns the slot to release, or -1.
-    func claimCore() async -> Int {
+    /// Acquires a heavy-lane permit and claims an idle physical core when one
+    /// is available, releasing the permit before yielding to another worker so
+    /// waiting heavy tasks already on free cores are not starved.
+    func acquireAndClaimCore(_ lane: Vega.Semaphore) async -> Int {
+        try? await lane.acquireIgnoringCancellation()
         guard let load = coreLoad else { return -1 }
         var moves = 0
         while true {
             guard let core = Runtime.currentCore else { return -1 }
             let slot = core % Self.coreSlots
-            if moves == Self.maxMoves || load[slot].load(ordering: .relaxed) == 0
-                || heavyRunning.load(ordering: .relaxed) >= shardCores {
+            let (claimed, _) = load[slot].compareExchange(expected: 0, desired: 1, ordering: .relaxed)
+            if claimed {
+                heavyRunning.add(1, ordering: .relaxed)
+                return slot
+            }
+            if moves == Self.maxMoves || heavyRunning.load(ordering: .relaxed) >= shardCores {
                 load[slot].add(1, ordering: .relaxed)
                 heavyRunning.add(1, ordering: .relaxed)
                 return slot
             }
-            moves += 1
+            moves &+= 1
+            lane.release()
             await Runtime.yieldToAnyWorker()
+            try? await lane.acquireIgnoringCancellation()
         }
     }
 
@@ -168,16 +182,18 @@ final class RouteCosts: @unchecked Sendable {
 
     /// The smoothed thread-hold time of route `index`.
     func averageNanos(_ index: Int) -> UInt64 {
-        average[index].load(ordering: .relaxed)
+        average[index &* Self.averageStride].load(ordering: .relaxed)
     }
 
     /// Whether to time this run of route `index`. Heavy routes are timed
     /// every run, so one that turns quick again leaves the lane promptly;
-    /// light ones one run in sixteen, so a route every thread serves is not
-    /// a cache line every thread writes.
+    /// light ones one run in sixteen, using a cheap per-exchange tick rather
+    /// than reading the monotonic clock on every request.
     @inline(__always)
-    func shouldSample(_ index: Int, heavy: Bool, now: UInt64) -> Bool {
-        heavy || now & 15 == 0 || average[index].load(ordering: .relaxed) == 0
+    func shouldSample(_ index: Int, heavy: Bool, tick: UInt32) -> Bool {
+        if heavy || (tick & 15) == 0 { return true }
+        return average[index &* Self.averageStride].load(ordering: .relaxed) == 0
+            && quiet[index].load(ordering: .relaxed) != RouteCosts.suspends
     }
 
     /// Folds one run's thread-hold time into route `index`'s average, an
@@ -185,10 +201,11 @@ final class RouteCosts: @unchecked Sendable {
     /// is a hint, and a lost sample changes nothing that matters.
     func record(_ index: Int, nanos: UInt64) {
         let sample = max(1, nanos)
-        let old = average[index].load(ordering: .relaxed)
+        let slot = index &* Self.averageStride
+        let old = average[slot].load(ordering: .relaxed)
         let new = old == 0 ? sample : old - old / 8 + sample / 8
         guard new != old else { return }
-        average[index].store(new, ordering: .relaxed)
+        average[slot].store(new, ordering: .relaxed)
         if (old > thresholdNanos) != (new > thresholdNanos), !declared[index] {
             Log.debug("\(index < names.count ? names[index] : "route \(index)") \(new > thresholdNanos ? "enters" : "leaves") the heavy lane: \(new / 1000) us average, last run \(nanos / 1000) us")
         }

@@ -108,11 +108,11 @@ func runHandler(_ x: UnsafeMutablePointer<Exchange>, _ app: CompiledApplication,
     // Only fails once the lane is closed, at shutdown: run regardless.
     var core = -1
     if let lane {
-        try? await lane.acquireIgnoringCancellation()
-        core = await costs.claimCore()
+        core = await costs.acquireAndClaimCore(lane)
     }
-    let start = monotonicNanos()
-    let sampled = costs.shouldSample(index, heavy: heavy, now: start)
+    x.pointee.sampleTick &+= 1
+    let sampled = costs.shouldSample(index, heavy: heavy, tick: x.pointee.sampleTick)
+    let start: UInt64 = sampled ? monotonicNanos() : 0
     let stamp = sampled ? Runtime.currentPollStamp : .none
     do {
         try await handler(Request(x), Response(x))
@@ -143,16 +143,24 @@ func runHandler(_ x: UnsafeMutablePointer<Exchange>, _ app: CompiledApplication,
             answerFailure(x)
         }
     }
-    // A large array answered is sent from where it is over HTTP/1 alone
-    // (HTTP1.swift): every other protocol frames it from the buffer.
+    // A large array answered is sent from where it is over HTTP/1, HTTP/2 and
+    // HTTP/3 (HTTP1.swift, HTTP2Writer.swift, HTTP3Connection.swift).
     if x.pointee.heldBody != nil {
-        if case .http1 = x.pointee.link {} else { x.pointee.settleHeldBody() }
+        switch x.pointee.link {
+        case .http1, .http2, .http3: break
+        default: x.pointee.settleHeldBody()
+        }
     }
-    // A handler that suspended gave its thread up; its time says nothing.
-    if sampled && Runtime.currentPollStamp == stamp {
-        costs.record(index, nanos: monotonicNanos() &- start)
+    // A handler that suspended gave its thread up; its time says nothing, and
+    // marking it stops cold-start sampling on every subsequent request.
+    if sampled {
+        if Runtime.currentPollStamp == stamp {
+            costs.record(index, nanos: monotonicNanos() &- start)
+        } else if stamp != nil {
+            costs.markSuspends(index)
+        }
     }
-    costs.releaseCore(core)
+    if core >= 0 { costs.releaseCore(core) }
     lane?.release()
 }
 

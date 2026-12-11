@@ -15,6 +15,30 @@ public protocol ResponseConvertible: SendableMetatype {
     func write(to response: borrowing Response) throws
 }
 
+/// Internal fast path for response types that can pre-resolve metadata (such as
+/// `JSONFastPath.writer`) once at route registration time.
+@usableFromInline
+protocol PreparedResponseConvertible: ResponseConvertible {
+    static func prepareWriter() -> (@Sendable (UnsafeRawPointer, borrowing Response) throws -> Void)?
+}
+
+/// Resolves a pre-bound writer for `R` once at route registration time.
+@usableFromInline
+func prepareResponseWriter<R: ResponseConvertible>(
+    _ type: R.Type
+) -> (@Sendable (R, borrowing Response) throws -> Void)? {
+    func open<P: PreparedResponseConvertible>(_ p: P.Type) -> (@Sendable (R, borrowing Response) throws -> Void)? {
+        guard let fn = p.prepareWriter() else { return nil }
+        return { value, response in
+            try withUnsafePointer(to: value) { ptr in
+                try fn(UnsafeRawPointer(ptr), response)
+            }
+        }
+    }
+    guard let p = R.self as? any PreparedResponseConvertible.Type else { return nil }
+    return open(p)
+}
+
 /// A value sent as JSON.
 public struct JSON<Value: Encodable>: ResponseConvertible {
     public var value: Value
@@ -27,6 +51,17 @@ public struct JSON<Value: Encodable>: ResponseConvertible {
 
     public func write(to response: borrowing Response) throws {
         try response.send(status: status, json: value)
+    }
+}
+
+extension JSON: PreparedResponseConvertible {
+    @usableFromInline
+    static func prepareWriter() -> (@Sendable (UnsafeRawPointer, borrowing Response) throws -> Void)? {
+        let fastWriter = JSONFastPath.writer(for: Value.self)
+        return { ptr, response in
+            let v = ptr.assumingMemoryBound(to: JSON<Value>.self).pointee
+            try response.sendPreparedJSON(status: v.status, value: v.value, fastWriter: fastWriter)
+        }
     }
 }
 
@@ -112,6 +147,19 @@ extension Optional: ResponseConvertible where Wrapped: ResponseConvertible {
     public func write(to response: borrowing Response) throws {
         guard let self else { throw HTTPError.notFound }
         try self.write(to: response)
+    }
+}
+
+extension Optional: PreparedResponseConvertible where Wrapped: ResponseConvertible {
+    @usableFromInline
+    static func prepareWriter() -> (@Sendable (UnsafeRawPointer, borrowing Response) throws -> Void)? {
+        guard let inner = Garuda.prepareResponseWriter(Wrapped.self) else { return nil }
+        return { ptr, response in
+            guard let value = ptr.assumingMemoryBound(to: Wrapped?.self).pointee else {
+                throw HTTPError.notFound
+            }
+            try inner(value, response)
+        }
     }
 }
 

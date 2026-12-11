@@ -9,9 +9,9 @@ import SwiftSyntaxMacros
 // way either way.
 //
 // Simpler than `@JSON`: a column is found by name and decoded, whatever it
-// holds, so there is no type to walk. The only distinction is whether the
-// member is optional, because an optional one must keep meaning what
-// `decodeIfPresent` meant -- no such column, or a NULL, is nil.
+// holds, so there is no type to walk. Passing each member's declaration index
+// as a positional hint gives O(1) column access when the query selects columns
+// in struct order, while falling back to name lookup otherwise.
 
 public struct PostgresRowMacro: ExtensionMacro {
 
@@ -50,11 +50,11 @@ public struct PostgresRowMacro: ExtensionMacro {
         let members = try JSONMacro.readMembers(of: structure).filter(\.readable)
         let visibility = JSONMacro.visibility(of: structure)
         var arguments: [String] = []
-        for member in members {
+        for (index, member) in members.enumerated() {
             if let wrapped = JSONMacro.unwrapped(member.type) {
-                arguments.append("\(member.name): try _row.optional(\(wrapped).self, \"\(member.name)\")")
+                arguments.append("\(member.name): try _row.optional(\(wrapped).self, \"\(member.name)\", at: \(index))")
             } else {
-                arguments.append("\(member.name): try _row.value(\(member.type).self, \"\(member.name)\")")
+                arguments.append("\(member.name): try _row.value(\(member.type).self, \"\(member.name)\", at: \(index))")
             }
         }
 

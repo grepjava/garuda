@@ -2,8 +2,9 @@
 // Answers with a type: JSON, text, HTML, bytes, a redirect.
 //
 // Each sets the content type the kind implies, unless the handler set one of
-// its own. JSON is encoded with a writer the connection keeps and reuses, so
-// answering a request costs no allocation for it after the first.
+// its own. Fast-path `@JSON` types write directly into `Exchange.responseBody`
+// with zero intermediate buffer or copy; Codable types reuse the connection's
+// `JSONWriter`.
 //===----------------------------------------------------------------------===//
 
 import GarudaWire
@@ -16,6 +17,46 @@ extension Response {
         let x = exchange
         guard !x.pointee.answered else { return }
         let code = (status ?? self.status).code
+        // Fast path: write `@JSON` types straight into `responseBody` with zero copy.
+        let wroteFast = try withUnsafeMutablePointer(to: &x.pointee.responseBody) { bodyPtr in
+            try JSONFastPath.write(value, into: bodyPtr)
+        }
+        if wroteFast {
+            if !x.pointee.hasContentType {
+                x.pointee.addTrustedContentType("application/json")
+            }
+            x.pointee.status = code
+            x.pointee.answered = true
+            return
+        }
+        try sendCodableJSON(status: code, value: value)
+    }
+
+    /// Pre-resolved JSON send used by typed routes so `TypeTable` is never
+    /// queried on the hot path.
+    @usableFromInline
+    func sendPreparedJSON<T: Encodable>(status: HTTPStatus?, value: T,
+                                        fastWriter: (any JSONWritable.Type)?) throws {
+        let x = exchange
+        guard !x.pointee.answered else { return }
+        let code = (status ?? self.status).code
+        if let fastWriter {
+            try withUnsafeMutablePointer(to: &x.pointee.responseBody) { bodyPtr in
+                try JSONFastPath.write(value, using: fastWriter, into: bodyPtr)
+            }
+            if !x.pointee.hasContentType {
+                x.pointee.addTrustedContentType("application/json")
+            }
+            x.pointee.status = code
+            x.pointee.answered = true
+            return
+        }
+        try sendCodableJSON(status: code, value: value)
+    }
+
+    @inline(never)
+    private func sendCodableJSON<T: Encodable>(status code: Int, value: T) throws {
+        let x = exchange
         let writer: JSONWriter
         if let kept = x.pointee.jsonWriter {
             writer = kept
@@ -23,11 +64,12 @@ extension Response {
             writer = JSONWriter()
             x.pointee.jsonWriter = writer
         }
-        // Encoded before anything is added to the answer, so a value that
-        // cannot be written leaves no JSON content type on the error.
-        try JSONCoder.encode(value, with: writer) { bytes, count in
+        writer.reset()
+        defer { writer.trim() }
+        try value.encode(to: JSONEncoding(writer: writer, level: -1, key: nil, path: .root))
+        try writer.finish { bytes, count in
             if !x.pointee.hasContentType {
-                _ = x.pointee.addContentType("application/json")
+                x.pointee.addTrustedContentType("application/json")
             }
             x.pointee.answer(code, bytes, count)
         }
@@ -35,14 +77,14 @@ extension Response {
 
     /// Answers with `body` as `text/plain; charset=utf-8`.
     public func send(status: HTTPStatus? = nil, text body: String) {
-        setContentTypeIfUnset("text/plain; charset=utf-8")
+        if !exchange.pointee.hasContentType { exchange.pointee.addTrustedContentType("text/plain; charset=utf-8") }
         send(status: status, body)
     }
 
     /// Answers with `body` as `text/html; charset=utf-8`. The bytes are sent
     /// as they are: whatever escaping the page needs is the caller's.
     public func send(status: HTTPStatus? = nil, html body: String) {
-        setContentTypeIfUnset("text/html; charset=utf-8")
+        if !exchange.pointee.hasContentType { exchange.pointee.addTrustedContentType("text/html; charset=utf-8") }
         send(status: status, body)
     }
 
@@ -80,8 +122,6 @@ extension Response {
             send(status: status)
             return
         }
-        // Through the coder, so that a reason holding a quote or a newline is
-        // still one JSON string.
         do {
             try send(status: status, json: ErrorBody(error: reason, fields: fields.isEmpty ? nil : fields))
         } catch {

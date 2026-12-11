@@ -34,6 +34,21 @@ public enum HTTPResponseWriter {
     /// Writes `HTTP/1.1 <code> <reason>\r\n`.
     @inlinable
     public static func writeStatusLine(_ buf: inout ByteBuffer, status: Int) {
+        switch status {
+        case 200: buf.write("HTTP/1.1 200 OK\r\n"); return
+        case 201: buf.write("HTTP/1.1 201 Created\r\n"); return
+        case 204: buf.write("HTTP/1.1 204 No Content\r\n"); return
+        case 301: buf.write("HTTP/1.1 301 Moved Permanently\r\n"); return
+        case 302: buf.write("HTTP/1.1 302 Found\r\n"); return
+        case 304: buf.write("HTTP/1.1 304 Not Modified\r\n"); return
+        case 400: buf.write("HTTP/1.1 400 Bad Request\r\n"); return
+        case 401: buf.write("HTTP/1.1 401 Unauthorized\r\n"); return
+        case 403: buf.write("HTTP/1.1 403 Forbidden\r\n"); return
+        case 404: buf.write("HTTP/1.1 404 Not Found\r\n"); return
+        case 405: buf.write("HTTP/1.1 405 Method Not Allowed\r\n"); return
+        case 500: buf.write("HTTP/1.1 500 Internal Server Error\r\n"); return
+        default: break
+        }
         buf.write("HTTP/1.1 ")
         buf.writeDecimal(status)
         buf.writeByte(cSP)
@@ -70,13 +85,20 @@ public enum HTTPResponseWriter {
             if !isFieldValueChar(value.base[i]) { return false }
             i &+= 1
         }
+        writeValidatedHeader(&buf, name: name, value: value)
+        return true
+    }
+
+    /// Emits one header whose name and value have already been validated.
+    @inlinable
+    public static func writeValidatedHeader(_ buf: inout ByteBuffer,
+                                            name: ByteSpan, value: ByteSpan) {
         buf.reserve(name.count &+ value.count &+ 4)
         buf.write(name)
         buf.writeByte(cColon)
         buf.writeByte(cSP)
         buf.write(value)
         buf.writeCRLF()
-        return true
     }
 
     /// Recognises the headers the server manages itself.
@@ -107,13 +129,15 @@ public enum HTTPResponseWriter {
 
     @inlinable
     public static func writeDate(_ buf: inout ByteBuffer, _ cache: borrowing DateCache) {
-        buf.write("Date: ")
-        buf.write(UnsafePointer(cache.bytes), cache.count)
-        buf.writeCRLF()
+        buf.write(UnsafePointer(cache.headerBytes), cache.headerCount)
     }
 
     @inlinable
     public static func writeContentLength(_ buf: inout ByteBuffer, _ n: Int) {
+        if n == 0 {
+            buf.write("Content-Length: 0\r\n")
+            return
+        }
         buf.write("Content-Length: ")
         buf.writeDecimal(n)
         buf.writeCRLF()

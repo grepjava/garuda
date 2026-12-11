@@ -1,21 +1,9 @@
 //===----------------------------------------------------------------------===//
 // Reading JSON without Codable.
 //
-// `Codable` describes a type's shape once and decides everything else at run
-// time: containers are existentials, keys are looked up through them, and the
-// metadata for each is fetched again for every document. Measured in a worker
-// rather than in a loop, decoding a small body through Codable costs 3.8
-// microseconds of a request that is otherwise 8.
-//
-// A type that conforms to `JSONReadable` reads itself instead, walking the
-// bytes with a `JSONReader`: no containers, no metadata, no boxes. The same
-// body then costs 0.8 microseconds. Writing that out is dull and easy to get
-// wrong, so `@JSON` writes it; this is what it writes against, and what a
-// conformance written by hand uses too.
-//
-// The coder finds the conformance itself (JSONFastPath.swift), so no call
-// site changes: `Body<Order>` reads this way for a type that has it and the
-// Codable way for a type that does not.
+// A type that conforms to `JSONReadable` reads itself in a single strict pass
+// straight out of the request bytes: no pre-scan, no containers, no metadata,
+// no existential boxes.
 //===----------------------------------------------------------------------===//
 
 import GarudaWire
@@ -57,7 +45,7 @@ public struct JSONName {
     func spelledOut() -> String { spelled }
 }
 
-/// Walks a JSON document, reading values out of it.
+/// Walks a JSON document in a single strict pass, validating syntax as it reads.
 ///
 /// It owns nothing: the bytes belong to whoever lent them, a request body
 /// most often, and must outlive it. Every read moves past what it read, or
@@ -67,6 +55,11 @@ public struct JSONReader {
     @usableFromInline let count: Int
     /// How far reading has got.
     public var index: Int
+    /// Current container nesting depth (bounded by `JSONCoder.depthLimit == 64`).
+    @usableFromInline var depth: Int = 0
+    /// Bit `d` is set once container at nesting level `d` has read its first item,
+    /// enforcing strict JSON comma placement without allocating a stack.
+    @usableFromInline var commaMask: UInt64 = 0
 
     /// Reads the document in `base`, which is `count` bytes long.
     @inlinable
@@ -83,38 +76,28 @@ public struct JSONReader {
             guard let base = buffer.baseAddress, buffer.count > 0 else {
                 throw JSONError.syntax(offset: 0)
             }
-            return try decode(type, from: base, count: buffer.count)
+            return try decodeSinglePass(type, from: base, count: buffer.count)
         }
     }
 
-    /// Reads `type` out of bytes lent by the engine.
+    /// Reads `type` out of bytes lent by the engine in a single strict pass.
     public static func decode<T: JSONReadable>(_ type: T.Type = T.self,
                                                from base: UnsafePointer<UInt8>,
                                                count: Int) throws -> T {
-        // Proved to be JSON first. Everything below is written for a document
-        // already known to be one: a separator is stepped over where it is
-        // found rather than required, and what is inside an escape is not
-        // looked at twice. That is sound for a body the coder scanned on the
-        // way in, and it means bytes that never were JSON -- `[1 2,]` -- would
-        // otherwise come back as a value. A request body pays for this once,
-        // not twice: `JSONCoder` scans and then comes in through
-        // `decodeValidated`.
-        var scanner = JSONScanner(base: base, count: count)
-        try scanner.skipValue()
-        let end = scanner.index
-        scanner.skipWhitespace()
-        guard scanner.index == count else { throw JSONError.trailingBytes(offset: end) }
-        return try decodeValidated(type, from: base, count: count)
+        guard count > 0 else { throw JSONError.syntax(offset: 0) }
+        return try decodeSinglePass(type, from: base, count: count)
     }
 
-    /// Reads `type` out of bytes already proved to be a whole JSON document.
-    static func decodeValidated<T: JSONReadable>(_ type: T.Type = T.self,
-                                                 from base: UnsafePointer<UInt8>,
-                                                 count: Int) throws -> T {
+    /// Single-pass strict decode of a complete JSON document.
+    @inline(__always)
+    static func decodeSinglePass<T: JSONReadable>(_ type: T.Type = T.self,
+                                                  from base: UnsafePointer<UInt8>,
+                                                  count: Int) throws -> T {
         var reader = JSONReader(base: base, count: count)
         let value = try T(json: &reader)
+        let end = reader.index
         reader.skipSpace()
-        guard reader.index == count else { throw JSONError.trailingBytes(offset: reader.index) }
+        guard reader.index == count else { throw JSONError.trailingBytes(offset: end) }
         return value
     }
 
@@ -130,15 +113,23 @@ public struct JSONReader {
         while index < count {
             let byte = base[index]
             guard byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D else { return }
-            index += 1
+            index &+= 1
         }
+    }
+
+    @inline(__always)
+    @usableFromInline
+    static func isValueStart(_ byte: UInt8) -> Bool {
+        byte == 0x7B || byte == 0x5B || byte == 0x22 ||
+        byte == 0x74 || byte == 0x66 || byte == 0x6E ||
+        byte == 0x2D || (byte >= 0x30 && byte <= 0x39)
     }
 
     /// Moves past one whole value, whatever it is. For a key the type does
     /// not know: unknown members are ignored, as they are through Codable.
     public mutating func skipValue() throws {
         var scanner = JSONScanner(base: base, count: count, at: index)
-        try scanner.skipValue()
+        try scanner.skipValue(depth: depth)
         index = scanner.index
     }
 
@@ -152,7 +143,7 @@ public struct JSONReader {
     mutating func take(_ byte: UInt8) -> Bool {
         skipSpace()
         guard index < count, base[index] == byte else { return false }
-        index += 1
+        index &+= 1
         return true
     }
 
@@ -161,7 +152,16 @@ public struct JSONReader {
     /// Opens an object, or throws where the value is not one.
     @inlinable
     public mutating func beginObject() throws {
-        guard take(0x7B) else { throw mismatch("an object") }
+        skipSpace()
+        guard depth < JSONCoder.depthLimit else { throw JSONError.depthExceeded(offset: index) }
+        guard index < count else { throw JSONError.syntax(offset: index) }
+        guard base[index] == 0x7B else {
+            if JSONReader.isValueStart(base[index]) { throw mismatch("an object") }
+            throw JSONError.syntax(offset: index)
+        }
+        index &+= 1
+        commaMask &= ~(UInt64(1) &<< depth)
+        depth &+= 1
     }
 
     /// The next key of an object, or nil once the object has ended. What
@@ -169,35 +169,49 @@ public struct JSONReader {
     @inlinable
     public mutating func nextKey() throws -> JSONName? {
         skipSpace()
-        if index < count, base[index] == 0x2C {
-            index += 1
-            skipSpace()
-        }
-        if index < count, base[index] == 0x7D {
-            index += 1
+        guard index < count else { throw JSONError.syntax(offset: index) }
+        let bit = UInt64(1) &<< (depth &- 1)
+        if base[index] == 0x7D {
+            index &+= 1
+            depth &-= 1
             return nil
         }
-        guard index < count, base[index] == 0x22 else { throw JSONError.syntax(offset: index) }
-        // One pass. The document was proved to be JSON before any of it was
-        // read (JSONDecoding.swift), so what is inside an escape does not
-        // have to be checked again here -- only stepped over, so that a
-        // quote written \" does not end the key.
-        let start = index + 1
+        if (commaMask & bit) != 0 {
+            guard base[index] == 0x2C else { throw JSONError.syntax(offset: index) }
+            index &+= 1
+            skipSpace()
+            guard index < count, base[index] == 0x22 else { throw JSONError.syntax(offset: index) }
+        } else {
+            guard base[index] == 0x22 else { throw JSONError.syntax(offset: index) }
+            commaMask |= bit
+        }
+        let start = index &+ 1
         var end = start
         var escaped = false
-        while end < count, base[end] != 0x22 {
-            if base[end] == 0x5C {
+        while end < count {
+            let b = base[end]
+            if b == 0x22 { break }
+            if b == 0x5C {
                 escaped = true
-                end += 1
+                end = try skipEscapedKeyString()
+                break
             }
-            end += 1
+            if b < 0x20 { throw JSONError.syntax(offset: end) }
+            end &+= 1
         }
         guard end < count else { throw JSONError.syntax(offset: index) }
-        index = end + 1
+        index = end &+ 1
         skipSpace()
         guard index < count, base[index] == 0x3A else { throw JSONError.syntax(offset: index) }
-        index += 1
-        return JSONName(base: base + start, count: end - start, escaped: escaped)
+        index &+= 1
+        return JSONName(base: base + start, count: end &- start, escaped: escaped)
+    }
+
+    @usableFromInline
+    mutating func skipEscapedKeyString() throws -> Int {
+        var scanner = JSONScanner(base: base, count: count, at: index)
+        try scanner.skipString()
+        return scanner.index &- 1
     }
 
     // MARK: - Arrays
@@ -205,7 +219,16 @@ public struct JSONReader {
     /// Opens an array, or throws where the value is not one.
     @inlinable
     public mutating func beginArray() throws {
-        guard take(0x5B) else { throw mismatch("an array") }
+        skipSpace()
+        guard depth < JSONCoder.depthLimit else { throw JSONError.depthExceeded(offset: index) }
+        guard index < count else { throw JSONError.syntax(offset: index) }
+        guard base[index] == 0x5B else {
+            if JSONReader.isValueStart(base[index]) { throw mismatch("an array") }
+            throw JSONError.syntax(offset: index)
+        }
+        index &+= 1
+        commaMask &= ~(UInt64(1) &<< depth)
+        depth &+= 1
     }
 
     /// Whether the array has another element, which is then read. Called
@@ -213,23 +236,29 @@ public struct JSONReader {
     @inlinable
     public mutating func nextElement() throws -> Bool {
         skipSpace()
-        if index < count, base[index] == 0x2C {
-            index += 1
-            skipSpace()
-        }
-        if index < count, base[index] == 0x5D {
-            index += 1
+        guard index < count else { throw JSONError.syntax(offset: index) }
+        let bit = UInt64(1) &<< (depth &- 1)
+        if base[index] == 0x5D {
+            index &+= 1
+            depth &-= 1
             return false
         }
-        guard index < count else { throw JSONError.syntax(offset: index) }
+        if (commaMask & bit) != 0 {
+            guard base[index] == 0x2C else { throw JSONError.syntax(offset: index) }
+            index &+= 1
+            skipSpace()
+            guard index < count, base[index] != 0x5D else { throw JSONError.syntax(offset: index) }
+        } else {
+            guard base[index] != 0x2C else { throw JSONError.syntax(offset: index) }
+            commaMask |= bit
+        }
         return true
     }
 
     // MARK: - Values
 
     /// Reads a value and names it in whatever goes wrong, so that a body
-    /// refused for its shape says which member was wrong. Nothing is built
-    /// unless something throws.
+    /// refused for its shape says which member was wrong.
     @inlinable
     public mutating func read<T: JSONReadable>(_ type: T.Type = T.self,
                                                named name: StaticString) throws -> T {
@@ -255,8 +284,10 @@ public struct JSONReader {
     @inlinable
     public mutating func takeNull() -> Bool {
         skipSpace()
-        guard index + 4 <= count, base[index] == 0x6E else { return false }
-        index += 4
+        guard index &+ 4 <= count,
+              base[index] == 0x6E, base[index &+ 1] == 0x75,
+              base[index &+ 2] == 0x6C, base[index &+ 3] == 0x6C else { return false }
+        index &+= 4
         return true
     }
 
@@ -264,24 +295,35 @@ public struct JSONReader {
     @inlinable
     public mutating func string() throws -> String {
         skipSpace()
-        guard index < count else { throw mismatch("a string") }
+        guard index < count else { throw JSONError.syntax(offset: index) }
         guard base[index] == 0x22 else {
-            throw base[index] == 0x6E ? JSONError.valueNotFound(path: "", expected: "String")
-                                      : mismatch("a string")
+            if base[index] == 0x6E, index &+ 4 <= count,
+               base[index &+ 1] == 0x75, base[index &+ 2] == 0x6C, base[index &+ 3] == 0x6C {
+                throw JSONError.valueNotFound(path: "", expected: "String")
+            }
+            if JSONReader.isValueStart(base[index]) { throw mismatch("a string") }
+            throw JSONError.syntax(offset: index)
         }
-        // The common case is a string with no escape in it, and then the
-        // bytes are the text: one pass to find the end, and one copy.
-        let start = index + 1
+        let start = index &+ 1
         var end = start
-        while end < count, base[end] != 0x22, base[end] != 0x5C { end += 1 }
-        guard end < count else { throw JSONError.syntax(offset: index) }
-        if base[end] == 0x22 {
-            let text = String(decoding: UnsafeBufferPointer(start: base + start,
-                                                            count: end - start), as: UTF8.self)
-            index = end + 1
-            return text
+        while end < count {
+            let b = base[end]
+            if b >= 0x20 && b != 0x22 && b != 0x5C {
+                end &+= 1
+                continue
+            }
+            if b == 0x22 {
+                let text = String(decoding: UnsafeBufferPointer(start: base + start,
+                                                                count: end &- start), as: UTF8.self)
+                index = end &+ 1
+                return text
+            }
+            if b == 0x5C {
+                return try stringWithEscapes()
+            }
+            throw JSONError.syntax(offset: end)
         }
-        return try stringWithEscapes()
+        throw JSONError.syntax(offset: index)
     }
 
     /// A string with an escape in it, which is undone rather than copied.
@@ -298,25 +340,24 @@ public struct JSONReader {
     @inlinable
     public mutating func integer<T: FixedWidthInteger>(_ type: T.Type = T.self) throws -> T {
         skipSpace()
-        guard index < count else { throw mismatch("\(type)") }
-        // Read and stepped over at once. A number too long to be a UInt64,
-        // or one with a fraction or an exponent, falls through to the
-        // reading that reports which it was.
+        guard index < count else { throw JSONError.syntax(offset: index) }
         var at = index
         let negative = base[at] == 0x2D
-        if negative { at += 1 }
+        if negative { at &+= 1 }
         var magnitude: UInt64 = 0
         let digitsFrom = at
         var overflowed = false
         while at < count, base[at] >= 0x30, base[at] <= 0x39 {
             let (product, times) = magnitude.multipliedReportingOverflow(by: 10)
-            let (sum, plus) = product.addingReportingOverflow(UInt64(base[at] - 0x30))
+            let (sum, plus) = product.addingReportingOverflow(UInt64(base[at] &- 0x30))
             if times || plus { overflowed = true }
             magnitude = sum
-            at += 1
+            at &+= 1
         }
+        let digitCount = at &- digitsFrom
+        let leadingZero = digitCount > 1 && base[digitsFrom] == 0x30
         let fraction = at < count && (base[at] == 0x2E || base[at] == 0x65 || base[at] == 0x45)
-        if at > digitsFrom, !overflowed, !fraction {
+        if digitCount > 0, !leadingZero, !overflowed, !fraction {
             index = at
             return try narrow(magnitude, negative: negative, to: T.self)
         }
@@ -324,21 +365,29 @@ public struct JSONReader {
     }
 
     /// A number that the pass above would not take: too long for a UInt64,
-    /// or with a fraction or an exponent, which is not a whole number.
+    /// leading zero, fraction/exponent, or non-number.
     @usableFromInline
     mutating func integerTheLongWay<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
-        let (magnitude, negative) = try JSONValue.integer(base, count, at: index, [],
-                                                          expected: "\(type)")
+        let b = base[index]
+        guard b == 0x2D || (b >= 0x30 && b <= 0x39) else {
+            if b == 0x6E, index &+ 4 <= count,
+               base[index &+ 1] == 0x75, base[index &+ 2] == 0x6C, base[index &+ 3] == 0x6C {
+                throw JSONError.valueNotFound(path: "", expected: "\(type)")
+            }
+            if JSONReader.isValueStart(b) { throw mismatch("\(type)") }
+            throw JSONError.syntax(offset: index)
+        }
+        let start = index
         try skipNumber()
+        let (magnitude, negative) = try JSONValue.integer(base, count, at: start, [],
+                                                          expected: "\(type)")
         return try narrow(magnitude, negative: negative, to: T.self)
     }
 
     /// The magnitude and sign just read, as the type that asked for them.
-    /// Inlinable, so it is specialized where `@JSON` code calls it, rather
-    /// than run generically through the type's witnesses.
     @inlinable
     func narrow<T: FixedWidthInteger>(_ magnitude: UInt64, negative: Bool,
-                                              to type: T.Type) throws -> T {
+                                      to type: T.Type) throws -> T {
         if negative {
             guard T.isSigned, magnitude <= UInt64(T.max.magnitude) + 1,
                   let value = T(exactly: Int64(bitPattern: ~magnitude &+ 1)) else {
@@ -355,9 +404,25 @@ public struct JSONReader {
     /// Reads a number that may have a fraction or an exponent.
     public mutating func double() throws -> Double {
         skipSpace()
-        guard index < count else { throw mismatch("Double") }
-        let value = try JSONValue.double(base, count, at: index, [])
-        try skipNumber()
+        guard index < count else { throw JSONError.syntax(offset: index) }
+        let b = base[index]
+        guard b == 0x2D || (b >= 0x30 && b <= 0x39) else {
+            if b == 0x6E, index &+ 4 <= count,
+               base[index &+ 1] == 0x75, base[index &+ 2] == 0x6C, base[index &+ 3] == 0x6C {
+                throw JSONError.valueNotFound(path: "", expected: "Double")
+            }
+            if JSONReader.isValueStart(b) { throw mismatch("Double") }
+            throw JSONError.syntax(offset: index)
+        }
+        var scanner = JSONScanner(base: base, count: count, at: index)
+        try scanner.skipNumber()
+        let end = scanner.index
+        let text = String(decoding: UnsafeBufferPointer(start: base + index, count: end &- index),
+                          as: UTF8.self)
+        guard let value = Double(text), value.isFinite else {
+            throw JSONError.numberOutOfRange(path: "")
+        }
+        index = end
         return value
     }
 
@@ -365,12 +430,33 @@ public struct JSONReader {
     @inlinable
     public mutating func boolean() throws -> Bool {
         skipSpace()
-        guard index < count else { throw mismatch("Bool") }
+        guard index < count else { throw JSONError.syntax(offset: index) }
         switch base[index] {
-        case 0x74: index += 4; return true
-        case 0x66: index += 5; return false
-        case 0x6E: throw JSONError.valueNotFound(path: "", expected: "Bool")
-        default: throw mismatch("Bool")
+        case 0x74:
+            guard index &+ 4 <= count,
+                  base[index &+ 1] == 0x72, base[index &+ 2] == 0x75, base[index &+ 3] == 0x65 else {
+                throw JSONError.syntax(offset: index)
+            }
+            index &+= 4
+            return true
+        case 0x66:
+            guard index &+ 5 <= count,
+                  base[index &+ 1] == 0x61, base[index &+ 2] == 0x6C,
+                  base[index &+ 3] == 0x73, base[index &+ 4] == 0x65 else {
+                throw JSONError.syntax(offset: index)
+            }
+            index &+= 5
+            return false
+        case 0x6E:
+            guard index &+ 4 <= count,
+                  base[index &+ 1] == 0x75, base[index &+ 2] == 0x6C, base[index &+ 3] == 0x6C else {
+                throw JSONError.syntax(offset: index)
+            }
+            throw JSONError.valueNotFound(path: "", expected: "Bool")
+        case 0x22, 0x7B, 0x5B, 0x2D, 0x30...0x39:
+            throw mismatch("Bool")
+        default:
+            throw JSONError.syntax(offset: index)
         }
     }
 
@@ -388,7 +474,7 @@ public struct JSONReader {
 ///
 /// `@JSON` writes the conformance; writing one by hand is the same work, with
 /// a `JSONReader`.
-public protocol JSONReadable {
+public protocol JSONReadable: SendableMetatype {
     /// Reads one value, leaving the reader just past it.
     init(json reader: inout JSONReader) throws
 }
@@ -475,8 +561,6 @@ extension Array: JSONReadable where Element: JSONReadable {
     public init(json reader: inout JSONReader) throws {
         try reader.beginArray()
         var elements: [Element] = []
-        // Room for a few, so a short list is not grown twice while it is
-        // read. A longer one grows as any array does.
         elements.reserveCapacity(8)
         var position = 0
         while try reader.nextElement() {

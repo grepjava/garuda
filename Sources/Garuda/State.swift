@@ -7,19 +7,9 @@
 //         try await start.state(PostgresPool.self).migrate(migrations)
 //     }
 //     app.get("/user/:id") { (id: Path<Int>, db: State<PostgresPool>) in … }
-//
-// A shard is a process. Its state is built in it, after it starts and before
-// it accepts anything, so a pool, a client or a cache belongs to that shard
-// alone; every thread of the shard shares it, which is why it is Sendable.
-// What every shard must see lives outside the processes, in a database, or in
-// a shared region (Vega's ShardConfiguration.sharedRegions).
-//
-// A factory or a start hook that throws stops the shard's start-up: it exits
-// rather than serve without what it needs, and the supervisor tries again.
-//
-// Once built, the state is only read. A handler's lookup scans a short flat
-// table by type: no lock, no dictionary, nothing counted.
 //===----------------------------------------------------------------------===//
+
+import Synchronization
 
 /// The shard a factory or hook runs in.
 public struct ShardInfo: Sendable {
@@ -54,12 +44,6 @@ public struct ShardContext: Sendable {
 extension Application {
     /// Builds a value in each shard, before it accepts anything, for handlers
     /// that ask for `State<Value>` and middleware that calls `request.state`.
-    /// Factories run in the order registered, so one may read what an earlier
-    /// one built through `start.state`. `shutdown` runs when the shard has
-    /// stopped serving, newest first.
-    ///
-    /// One value per type: registering a type twice is a mistake, and stops
-    /// the program.
     public func state<Value: Sendable>(
         _ make: @escaping @Sendable (_ start: ShardContext) async throws -> Value,
         shutdown: (@Sendable (Value) async -> Void)? = nil
@@ -74,7 +58,10 @@ extension Application {
                 if let value = stored as? Value { await shutdown(value) }
             }
         }
-        let build: @Sendable (ShardContext) async throws -> any Sendable = { start in try await make(start) }
+        let build: @Sendable (ShardContext) async throws -> (any Sendable, AnyObject) = { start in
+            let v = try await make(start)
+            return (v, TypedServiceBox(v))
+        }
         stateFactories.append(StateFactory(key: key, name: "\(Value.self)", make: build, shutdown: stop))
     }
 
@@ -99,8 +86,14 @@ extension Application {
 struct StateFactory: Sendable {
     let key: ObjectIdentifier
     let name: String
-    let make: @Sendable (ShardContext) async throws -> any Sendable
+    let make: @Sendable (ShardContext) async throws -> (any Sendable, AnyObject)
     let shutdown: (@Sendable (any Sendable) async -> Void)?
+}
+
+/// Typed box allowing O(1) slot loads with zero existential dynamic cast.
+final class TypedServiceBox<Value: Sendable>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
 }
 
 // MARK: - Building and finding
@@ -109,6 +102,7 @@ struct StateFactory: Sendable {
 final class ServiceTable: @unchecked Sendable {
     private var keys: UnsafeMutablePointer<ObjectIdentifier>
     private var values: UnsafeMutablePointer<any Sendable>
+    private var boxes: UnsafeMutablePointer<AnyObject>
     private(set) var count = 0
     private var capacity: Int
 
@@ -116,20 +110,39 @@ final class ServiceTable: @unchecked Sendable {
         self.capacity = max(1, capacity)
         keys = .allocate(capacity: self.capacity)
         values = .allocate(capacity: self.capacity)
+        boxes = .allocate(capacity: self.capacity)
     }
 
     deinit {
         values.deinitialize(count: count)
         values.deallocate()
+        boxes.deinitialize(count: count)
+        boxes.deallocate()
         keys.deallocate()
     }
 
     /// Adds a value. Only while the shard starts, from one task.
-    func add(_ key: ObjectIdentifier, _ value: any Sendable) {
+    func add(_ key: ObjectIdentifier, _ value: any Sendable, box: AnyObject) {
         precondition(count < capacity, "more state than was registered")
         (keys + count).initialize(to: key)
         (values + count).initialize(to: value)
+        (boxes + count).initialize(to: box)
         count += 1
+    }
+
+    @inline(__always)
+    func slot(of key: ObjectIdentifier) -> Int {
+        var i = 0
+        while i < count {
+            if keys[i] == key { return i }
+            i &+= 1
+        }
+        return -1
+    }
+
+    @inline(__always)
+    func value<Value: Sendable>(_ type: Value.Type, at slot: Int) -> Value {
+        unsafeDowncast(boxes[slot], to: TypedServiceBox<Value>.self).value
     }
 
     @inline(__always)
@@ -156,7 +169,8 @@ extension CompiledApplication {
         startTracing()
         for factory in stateFactories {
             do {
-                services.add(factory.key, try await factory.make(context))
+                let (value, box) = try await factory.make(context)
+                services.add(factory.key, value, box: box)
             } catch {
                 throw ShardStartError(what: "app.state for \(factory.name)", error: error)
             }
@@ -194,8 +208,12 @@ struct ShardStartError: Error, CustomStringConvertible {
 }
 
 func missingState(_ type: Any.Type) -> HTTPError {
-    // The program never registered it: a fault here, not the client's.
     HTTPError(.internalServerError, "no \(type) was registered with app.state")
+}
+
+/// Per-route cached slot index into `ServiceTable`. Resolved once on first request.
+final class StateSlotCache: @unchecked Sendable {
+    let slot = Atomic<Int>(-1)
 }
 
 // MARK: - Reaching it from a request
@@ -203,9 +221,6 @@ func missingState(_ type: Any.Type) -> HTTPError {
 /// A value the shard built at start-up, asked for by its type:
 ///
 ///     app.get("/user/:id") { (id: Path<Int>, db: State<Database>) in … }
-///
-/// A route asking for a type no `app.state` builds is found by `problems()`,
-/// before the server starts.
 public struct State<Value: Sendable>: RequestExtractor, Sendable {
     public var value: Value
 
@@ -218,11 +233,18 @@ public struct State<Value: Sendable>: RequestExtractor, Sendable {
     }
 }
 
-/// An extractor that needs something `app.state` builds, so that a route
-/// asking for what nothing registers is found before the server starts.
-///
-/// `State<T>?` does not conform: an optional extractor is nil where the one
-/// it wraps would have refused, which is a route saying it can do without.
+extension State: PreparedRequestExtractor {
+    @usableFromInline
+    static func prepareSyncExtractor() -> (@Sendable (borrowing Request, inout Int, UnsafeMutableRawPointer) throws -> Void)? {
+        let cache = StateSlotCache()
+        let key = ObjectIdentifier(Value.self)
+        return { request, _, out in
+            let v: Value = try request.stateAtCachedSlot(Value.self, key: key, cache: cache)
+            out.assumingMemoryBound(to: State<Value>.self).initialize(to: State(v))
+        }
+    }
+}
+
 protocol StateRequiring {
     static var requiredStateType: Any.Type { get }
 }
@@ -246,5 +268,29 @@ extension Request {
             throw missingState(Value.self)
         }
         return value
+    }
+
+    @inline(__always)
+    func stateAtCachedSlot<Value: Sendable>(
+        _ type: Value.Type, key: ObjectIdentifier, cache: StateSlotCache
+    ) throws(HTTPError) -> Value {
+        guard let app = exchange.pointee.application else { throw missingState(Value.self) }
+        let s = cache.slot.load(ordering: .relaxed)
+        if s >= 0 {
+            return app._withUnsafeGuaranteedRef { compiled in
+                if s < compiled.services.count {
+                    return compiled.services.value(Value.self, at: s)
+                }
+                return nil
+            } ?? {
+                // Should never happen unless reused across a different app; fall back cleanly.
+                let found = app._withUnsafeGuaranteedRef { $0.services.find(Value.self) }
+                return found!
+            }()
+        }
+        let resolved = app._withUnsafeGuaranteedRef { $0.services.slot(of: key) }
+        guard resolved >= 0 else { throw missingState(Value.self) }
+        cache.slot.store(resolved, ordering: .relaxed)
+        return app._withUnsafeGuaranteedRef { $0.services.value(Value.self, at: resolved) }
     }
 }

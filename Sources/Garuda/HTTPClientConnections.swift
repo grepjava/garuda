@@ -134,22 +134,92 @@ final class ClientConnections: Sendable {
     /// How long one is kept unused.
     let idleTime = Duration.seconds(30)
 
+    /// Bounded LIFO-take / FIFO-evict queue with O(1) push, popLast, and popFirst.
+    private struct IdleQueue {
+        private var ring: [ClientConnection?] = []
+        private var head = 0
+        private(set) var count = 0
+
+        var isEmpty: Bool { count == 0 }
+
+        mutating func push(_ c: ClientConnection, limit: Int) -> ClientConnection? {
+            if ring.isEmpty {
+                ring = Array(repeating: nil, count: max(4, limit))
+            }
+            var evicted: ClientConnection? = nil
+            if count >= limit {
+                evicted = ring[head]
+                ring[head] = nil
+                head = (head &+ 1) % ring.count
+                count &-= 1
+            } else if count == ring.count {
+                var grown = Array<ClientConnection?>(repeating: nil, count: ring.count * 2)
+                for i in 0..<count { grown[i] = ring[(head &+ i) % ring.count] }
+                ring = grown
+                head = 0
+            }
+            let tail = (head &+ count) % ring.count
+            ring[tail] = c
+            count &+= 1
+            return evicted
+        }
+
+        mutating func popLast() -> ClientConnection? {
+            guard count > 0 else { return nil }
+            count &-= 1
+            let idx = (head &+ count) % ring.count
+            let c = ring[idx]
+            ring[idx] = nil
+            return c
+        }
+
+        mutating func evictExpired(now: ContinuousClock.Instant, idleTime: Duration,
+                                   into dropped: inout [ClientConnection]) {
+            var remaining = 0
+            var writeIdx = head
+            for i in 0..<count {
+                let idx = (head &+ i) % ring.count
+                guard let c = ring[idx] else { continue }
+                ring[idx] = nil
+                if now - c.idleSince < idleTime {
+                    ring[writeIdx] = c
+                    writeIdx = (writeIdx &+ 1) % ring.count
+                    remaining &+= 1
+                } else {
+                    dropped.append(c)
+                }
+            }
+            count = remaining
+        }
+    }
+
     private struct Kept {
-        var idle: [OriginKey: [ClientConnection]] = [:]
+        var idle: [OriginKey: IdleQueue] = [:]
         var lastSweep = ContinuousClock.now
     }
 
-    private let kept = Mutex(Kept())
+    private final class Shard: Sendable {
+        let kept = Mutex(Kept())
+    }
+
+    private static let shardCount = 16
+    private let shards: [Shard] = (0..<16).map { _ in Shard() }
     private let open = Atomic<Int>(0)
     private let contexts = Mutex<[String: TLSContext]>([:])
+
+    @inline(__always)
+    private func shard(for key: OriginKey) -> Shard {
+        shards[Int(UInt(bitPattern: key.hashValue) & UInt(Self.shardCount &- 1))]
+    }
 
     /// A kept connection to `key` that is still fit to use, newest first.
     func take(_ key: OriginKey) -> ClientConnection? {
         let now = ContinuousClock.now
+        let bucket = shard(for: key)
         while true {
-            let taken: ClientConnection? = kept.withLock { kept in
-                guard var list = kept.idle[key], let last = list.popLast() else { return nil }
-                kept.idle[key] = list.isEmpty ? nil : list
+            let taken: ClientConnection? = bucket.kept.withLock { kept in
+                guard var queue = kept.idle[key], let last = queue.popLast() else { return nil }
+                kept.idle[key] = queue.isEmpty ? nil : queue
                 return last
             }
             guard let connection = taken else { return nil }
@@ -166,19 +236,20 @@ final class ClientConnections: Sendable {
         let now = ContinuousClock.now
         connection.idleSince = now
         var dropped: [ClientConnection] = []
-        kept.withLock { kept in
-            var list = kept.idle[connection.key, default: []]
-            list.append(connection)
-            if list.count > idlePerKey { dropped.append(list.removeFirst()) }
-            kept.idle[connection.key] = list
-            // The ones nobody came back for, wherever they go.
+        let bucket = shard(for: connection.key)
+        bucket.kept.withLock { kept in
+            var queue = kept.idle[connection.key] ?? IdleQueue()
+            if let evicted = queue.push(connection, limit: idlePerKey) {
+                dropped.append(evicted)
+            }
+            kept.idle[connection.key] = queue
             if now - kept.lastSweep >= .seconds(1) {
                 kept.lastSweep = now
-                for (key, list) in kept.idle {
-                    let fresh = list.filter { now - $0.idleSince < idleTime }
-                    guard fresh.count < list.count else { continue }
-                    dropped.append(contentsOf: list.filter { now - $0.idleSince >= idleTime })
-                    kept.idle[key] = fresh.isEmpty ? nil : fresh
+                let keys = Array(kept.idle.keys)
+                for key in keys {
+                    guard var q = kept.idle[key] else { continue }
+                    q.evictExpired(now: now, idleTime: idleTime, into: &dropped)
+                    kept.idle[key] = q.isEmpty ? nil : q
                 }
             }
         }
@@ -187,16 +258,26 @@ final class ClientConnections: Sendable {
 
     /// Closes every kept connection.
     func closeIdle() {
-        let all = kept.withLock { kept in
-            let all = kept.idle
-            kept.idle = [:]
-            return all
+        var all: [[OriginKey: IdleQueue]] = []
+        all.reserveCapacity(Self.shardCount)
+        for sh in shards {
+            all.append(sh.kept.withLock { kept in
+                let cur = kept.idle
+                kept.idle = [:]
+                return cur
+            })
         }
         _ = all
     }
 
     /// How many are kept, for tests.
-    var idleCount: Int { kept.withLock { $0.idle.values.reduce(0) { $0 + $1.count } } }
+    var idleCount: Int {
+        var total = 0
+        for sh in shards {
+            total &+= sh.kept.withLock { $0.idle.values.reduce(0) { $0 + $1.count } }
+        }
+        return total
+    }
 
     /// One more is about to be opened, if the limit allows.
     func opening() throws(OutboundError) {

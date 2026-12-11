@@ -68,8 +68,23 @@ public enum HTTPParser {
         head.method = classifyMethod(base + methodStart, methodLen)
         i &+= 1
 
+        // Single-pass target scan: find SP, first '?' (query split), and '%'
+        // in the path portion without secondary memchr calls.
         let targetStart = i
-        while i < count, base[i] > cSP, base[i] != 0x7F { i &+= 1 }
+        var qIndex = -1
+        var pathHasPercent = false
+        while i < count {
+            let b = base[i]
+            if b <= cSP || b == 0x7F { break }
+            if qIndex < 0 {
+                if b == cQuestion {
+                    qIndex = i &- targetStart
+                } else if b == cPercent {
+                    pathHasPercent = true
+                }
+            }
+            i &+= 1
+        }
         if i == count { return count > maxHeadSize ? .failure(.uriTooLong) : .incomplete }
         if base[i] != cSP { return .failure(.badRequestLine) }
         let targetLen = i &- targetStart
@@ -78,9 +93,6 @@ public enum HTTPParser {
         head.target = HTTPSlice(targetStart, targetLen)
         i &+= 1
 
-        // Split target into path and query without a second scan of the whole
-        // thing: the query, when present, is usually short and near the end.
-        let qIndex = findByte(base + targetStart, targetLen, cQuestion)
         if qIndex >= 0 {
             head.path = HTTPSlice(targetStart, qIndex)
             head.query = HTTPSlice(targetStart &+ qIndex &+ 1, targetLen &- qIndex &- 1)
@@ -88,13 +100,16 @@ public enum HTTPParser {
             head.path = HTTPSlice(targetStart, targetLen)
             head.query = HTTPSlice(targetStart &+ targetLen, 0)
         }
-        if hasPercent(base + Int(head.path.offset), Int(head.path.length)) {
+        if pathHasPercent {
             head.flags.insert(.escapedPath)
         }
 
         // "HTTP/1." DIGIT CRLF -- exactly 10 bytes.
         if count &- i < 10 { return .incomplete }
-        if !equalsExact(base + i, 7, "HTTP/1.") { return .failure(.badVersion) }
+        if base[i] != 0x48 || base[i &+ 1] != 0x54 || base[i &+ 2] != 0x54 || base[i &+ 3] != 0x50
+            || base[i &+ 4] != 0x2F || base[i &+ 5] != 0x31 || base[i &+ 6] != 0x2E {
+            return .failure(.badVersion)
+        }
         let minorByte = base[i &+ 7]
         if minorByte != 48 && minorByte != 49 { return .failure(.badVersion) }
         head.httpMinor = minorByte &- 48
@@ -137,11 +152,7 @@ public enum HTTPParser {
             if base[i] == cSP || base[i] == cHT { return .failure(.badHeader) }
 
             let nameStart = i
-            var hash: UInt32 = 2166136261
-            while i < count, isTokenChar(base[i]) {
-                hash = (hash ^ UInt32(asciiLower(base[i]))) &* 16777619
-                i &+= 1
-            }
+            while i < count, isTokenChar(base[i]) { i &+= 1 }
             if i == count { return .incomplete }
             let nameLen = i &- nameStart
             if nameLen == 0 { return .failure(.badHeader) }
@@ -175,7 +186,7 @@ public enum HTTPParser {
             if n == maxHeaders { return .failure(.tooManyHeaders) }
             headers[n] = HTTPHeaderRef(name: HTTPSlice(nameStart, nameLen),
                                        value: HTTPSlice(valueStart, valueEnd &- valueStart),
-                                       nameHash: hash)
+                                       nameHash: 0)
             n &+= 1
 
             // ---- framing-relevant fields ----
@@ -253,29 +264,6 @@ public enum HTTPParser {
         return .complete
     }
 
-    /// Checks one `Transfer-Encoding` value, which is a comma-separated list of
-    /// transfer-codings (RFC 9112 6.1) and not the single token it looks like.
-    ///
-    /// The suffix test this replaced -- does the value end in `chunked` --
-    /// accepted `xchunked`, and accepted `gzip, chunked` while quietly dropping
-    /// the gzip layer, which hands the application a body that is not the one
-    /// the client sent. Both are how a parser ends up framing a request
-    /// differently from the proxy in front of it.
-    ///
-    /// Only a bare `chunked` frames a body here:
-    ///
-    ///   * the final coding is not `chunked` -- `xchunked`, `gzip`,
-    ///     `chunked, gzip`, or `chunked;x=1`, since chunked takes no parameters
-    ///     -- so the body length cannot be determined and RFC 9112 6.3 requires
-    ///     400, not 501;
-    ///   * `chunked` is final but wraps a coding we cannot remove
-    ///     (`gzip, chunked`): 501, per RFC 9112 6.1.
-    ///
-    /// Empty elements are skipped rather than rejected: the list rule in
-    /// RFC 9110 5.6.1 requires a recipient to tolerate them, and they do not
-    /// change which coding is last.
-    ///
-    /// Returns nil when the value frames the body as plain chunked.
     @inlinable
     static func checkTransferEncoding(_ p: UnsafePointer<UInt8>, _ n: Int) -> HTTPParseError? {
         var i = 0
@@ -303,17 +291,17 @@ public enum HTTPParser {
         return codings == 1 ? nil : .unsupportedTransferEncoding
     }
 
-    /// Method classification by length and first byte: one comparison chain,
-    /// no hashing, and the common verbs land first.
+    /// Method classification by length and direct byte comparison: common verbs
+    /// land first with no `memcmp` calls.
     @inlinable
     public static func classifyMethod(_ p: UnsafePointer<UInt8>, _ n: Int) -> HTTPMethod {
         switch n {
         case 3:
-            if equalsExact(p, 3, "GET") { return .get }
-            if equalsExact(p, 3, "PUT") { return .put }
+            if p[0] == 0x47 && p[1] == 0x45 && p[2] == 0x54 { return .get }     // GET
+            if p[0] == 0x50 && p[1] == 0x55 && p[2] == 0x54 { return .put }     // PUT
         case 4:
-            if equalsExact(p, 4, "POST") { return .post }
-            if equalsExact(p, 4, "HEAD") { return .head }
+            if p[0] == 0x50 && p[1] == 0x4F && p[2] == 0x53 && p[3] == 0x54 { return .post } // POST
+            if p[0] == 0x48 && p[1] == 0x45 && p[2] == 0x41 && p[3] == 0x44 { return .head } // HEAD
         case 5:
             if equalsExact(p, 5, "PATCH") { return .patch }
             if equalsExact(p, 5, "TRACE") { return .trace }

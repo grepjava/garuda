@@ -41,13 +41,32 @@ import VegaWire
 import GarudaWire
 import Vega
 import VegaIO
+import VegaTLS
 
 /// DATA one writer pass frames, across every stream, before it writes.
 let h2WritePass = 64 * 1024
 
 /// The write half, for whichever task holds the write role.
 protocol H2Sink: AnyObject, Sendable {
-    func send(_ bytes: UnsafeRawBufferPointer) async throws(IOError)
+    nonisolated(nonsending) func send(_ bytes: UnsafeRawBufferPointer) async throws(IOError)
+}
+
+/// Concrete sink dispatch for TCP and TLS write halves, avoiding existential
+/// async hops when `H2Connection.answer` writes directly.
+enum H2FastSink: @unchecked Sendable {
+    case tcp(Unmanaged<H2WriteHalf<WriteHalf>>)
+    case tls(Unmanaged<H2WriteHalf<TLSWriter<WriteHalf>>>)
+    case other
+
+    init(_ sink: any H2Sink) {
+        if let tcp = sink as? H2WriteHalf<WriteHalf> {
+            self = .tcp(Unmanaged.passUnretained(tcp))
+        } else if let tls = sink as? H2WriteHalf<TLSWriter<WriteHalf>> {
+            self = .tls(Unmanaged.passUnretained(tls))
+        } else {
+            self = .other
+        }
+    }
 }
 
 /// Holds a connection's write half where every task that may take the write
@@ -61,7 +80,7 @@ final class H2WriteHalf<W: AsyncWriter & ~Copyable & Sendable>: H2Sink, @uncheck
         half.initialize(to: writer)
     }
 
-    func send(_ bytes: UnsafeRawBufferPointer) async throws(IOError) {
+    nonisolated(nonsending) func send(_ bytes: UnsafeRawBufferPointer) async throws(IOError) {
         try await half.pointee.write(bytes)
     }
 
@@ -188,7 +207,7 @@ func encodeContentLength(_ n: Int, into block: inout ByteBuffer) {
 extension H2Connection {
     /// Writes until the connection is done: the reader has finished and
     /// every stream task has, or the connection failed.
-    func runWriter() async {
+    func runWriter<W: AsyncWriter & ~Copyable & Sendable>(_ half: H2WriteHalf<W>) async {
         var incoming: [H2Stream] = []
         var sending: [H2Stream] = []
         var finished: [H2Stream] = []
@@ -234,7 +253,8 @@ extension H2Connection {
                 // A GOAWAY, usually: one try at telling the peer why. The
                 // role is kept: nothing writes after this.
                 if wOut.readableBytes > 0 {
-                    _ = try? await sink.send(UnsafeRawBufferPointer(start: wOut.readPointer, count: wOut.readableBytes))
+                    _ = try? await half.half.pointee.write(
+                        UnsafeRawBufferPointer(start: wOut.readPointer, count: wOut.readableBytes))
                 }
                 wOut.clear()
                 break
@@ -253,7 +273,8 @@ extension H2Connection {
             var failed = false
             if wrote {
                 do {
-                    try await sink.send(UnsafeRawBufferPointer(start: wOut.readPointer, count: wOut.readableBytes))
+                    try await half.half.pointee.write(
+                        UnsafeRawBufferPointer(start: wOut.readPointer, count: wOut.readableBytes))
                 } catch {
                     writeFailed.store(true, ordering: .relaxed)
                     failed = true
@@ -322,22 +343,56 @@ extension H2Connection {
         return true
     }
 
+    /// Under the lock, already holding the write role: spends windows for `s`'s
+    /// answer of `data` bytes and appends any waiting control frames ahead of it.
+    func continueRole(for s: H2Stream, data: Int) -> Bool {
+        if stopping { return false }
+        if data > 0 {
+            if data > s.sendWindow || data > sendWindow || data > h2WritePass { return false }
+            s.sendWindow &-= data
+            sendWindow &-= data
+        }
+        if control.readableBytes > 0 {
+            wOut.write(control.readPointer, control.readableBytes)
+            control.clear()
+        }
+        frameSizeForRole = peerMaxFrameSize
+        return true
+    }
+
     /// With the write role, its windows spent: frames `s`'s whole answer
     /// into `wOut`.
     func frameWhole(_ s: H2Stream) {
         let frameSize = frameSizeForRole
         if encodeHead(s, into: &wOut, block: &wBlock, encoder: HPACKEncoder(),
                       frameSize: frameSize) {
-            let body = UnsafePointer(s.x.pointee.responseBody.readPointer)
-            var sent = 0
-            while sent < s.length {
-                let n = min(s.length &- sent, frameSize)
-                // A short body is not ended: `ended` resets it.
-                frame(&wOut, n, .data, sent &+ n == s.length && !s.short ? .endStream : [], s.id)
-                wOut.write(body + sent, n)
-                sent &+= n
+            let length = s.length
+            let short = s.short
+            let id = s.id
+            if let held = s.x.pointee.heldBody {
+                held.withUnsafeBufferPointer { buf in
+                    guard let body = buf.baseAddress else { return }
+                    var sent = 0
+                    while sent < length {
+                        let n = min(length &- sent, frameSize)
+                        frame(&wOut, n, .data, sent &+ n == length && !short ? .endStream : [], id)
+                        wOut.write(body + sent, n)
+                        sent &+= n
+                    }
+                    s.sent = sent
+                }
+            } else {
+                let body = UnsafePointer(s.x.pointee.responseBody.readPointer)
+                var sent = 0
+                while sent < length {
+                    let n = min(length &- sent, frameSize)
+                    // A short body is not ended: `ended` resets it.
+                    frame(&wOut, n, .data, sent &+ n == length && !short ? .endStream : [], id)
+                    wOut.write(body + sent, n)
+                    sent &+= n
+                }
+                s.sent = sent
             }
-            s.sent = sent
             ended(s, into: &wOut)
         }
     }
@@ -348,8 +403,16 @@ extension H2Connection {
     func sendFramed() async -> Bool {
         defer { wOut.clear() }
         guard wOut.readableBytes > 0 else { return true }
+        let buf = UnsafeRawBufferPointer(start: wOut.readPointer, count: wOut.readableBytes)
         do {
-            try await sink.send(UnsafeRawBufferPointer(start: wOut.readPointer, count: wOut.readableBytes))
+            switch fastSink {
+            case .tcp(let h):
+                try await h.takeUnretainedValue().half.pointee.write(buf)
+            case .tls(let h):
+                try await h.takeUnretainedValue().half.pointee.write(buf)
+            case .other:
+                try await sink.send(buf)
+            }
             return true
         } catch {
             writeFailed.store(true, ordering: .relaxed)
@@ -433,11 +496,14 @@ extension H2Connection {
             encode(encoder, "x-request-id", x.pointee.requestID.readPointer, x.pointee.requestID.readableBytes,
                    into: &block)
         }
+        let hasManaged = !kinds.intersection([.contentLength, .transferEncoding, .connection]).isEmpty
         x.pointee.forEachResponseHeader { name, value in
-            let kind = HTTPResponseWriter.classify(name)
-            // Length is what END_STREAM says it is, and a connection's
-            // management has no meaning on a stream.
-            if kind == .contentLength || kind == .transferEncoding || kind == .connection { return }
+            if hasManaged {
+                let kind = HTTPResponseWriter.classify(name)
+                // Length is what END_STREAM says it is, and a connection's
+                // management has no meaning on a stream.
+                if kind == .contentLength || kind == .transferEncoding || kind == .connection { return }
+            }
             if HTTP2.isConnectionSpecific(name.base, name.count) { return }
             fieldCache.encode(encoder, name.base, name.count, value.count > 0 ? value.base : emptyBlock, value.count,
                               into: &block)
@@ -546,15 +612,30 @@ extension H2Connection {
             }
             var endedNow = false
             if grant > 0 {
-                let body = UnsafePointer(s.x.pointee.responseBody.readPointer)
-                while grant > 0 {
-                    let n = min(grant, frameSize)
-                    let end = last && s.sent + n == s.length && !s.short
-                    frame(&out, n, .data, end ? .endStream : [], s.id)
-                    out.write(body + s.sent, n)
-                    s.sent += n
-                    grant -= n
-                    endedNow = end
+                if !s.streamed, let held = s.x.pointee.heldBody {
+                    held.withUnsafeBufferPointer { buf in
+                        guard let body = buf.baseAddress else { return }
+                        while grant > 0 {
+                            let n = min(grant, frameSize)
+                            let end = last && s.sent + n == s.length && !s.short
+                            frame(&out, n, .data, end ? .endStream : [], s.id)
+                            out.write(body + s.sent, n)
+                            s.sent += n
+                            grant -= n
+                            endedNow = end
+                        }
+                    }
+                } else {
+                    let body = UnsafePointer(s.x.pointee.responseBody.readPointer)
+                    while grant > 0 {
+                        let n = min(grant, frameSize)
+                        let end = last && s.sent + n == s.length && !s.short
+                        frame(&out, n, .data, end ? .endStream : [], s.id)
+                        out.write(body + s.sent, n)
+                        s.sent += n
+                        grant -= n
+                        endedNow = end
+                    }
                 }
             }
             if s.sent == s.length && last {

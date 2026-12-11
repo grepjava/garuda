@@ -284,7 +284,7 @@ func serveHTTP2<R: AsyncReader & ~Copyable, W: AsyncWriter & ~Copyable & Sendabl
                                   sink: sink)
     connection.begin()
     let writer = service.runtime.spawn {
-        await connection.runWriter()
+        await connection.runWriter(sink)
         await sink.close(closeWriter)
     }
     service.register(connection)
@@ -472,6 +472,8 @@ final class H2Connection: @unchecked Sendable {
     /// The write half: kept alive by `serveHTTP2` and the writer, which
     /// outlive every task that writes.
     unowned(unsafe) let sink: any H2Sink
+    /// Concrete dispatch for production sinks to avoid existential async hops.
+    let fastSink: H2FastSink
     @exclusivity(unchecked) var wOut = ByteBuffer(capacity: 16 * 1024)
     @exclusivity(unchecked) var wBlock = ByteBuffer(capacity: 1024)
     @exclusivity(unchecked) var fieldCache = H2FieldCache()
@@ -507,6 +509,7 @@ final class H2Connection: @unchecked Sendable {
     init(app: CompiledApplication, limits: ConnectionLimits, parts: UnsafeMutablePointer<ConnectionParts>,
          service: HTTP2Service, secure: Bool, sink: any H2Sink) {
         self.sink = sink
+        self.fastSink = H2FastSink(sink)
         self.app = app
         self.limits = limits
         settings = limits.http2
@@ -594,22 +597,98 @@ final class H2Connection: @unchecked Sendable {
         _ reader: borrowing R, writer half: H2WriteHalf<W>
     ) async {
         var failed = false
+        var holdingRole = false
+        var inlineEarned = 0
         while true {
             if !handleFrames() {
                 failed = true
                 break
             }
             // A stream to answer here, with the frames after its request
-            // still in the buffer: they are handled once it is answered.
+            // still in the buffer: they are handled once it is answered,
+            // batching consecutive inline responses into one write.
             while let s = inlineStream {
                 inlineStream = nil
-                await answerInline(s, half)
-                if !handleFrames() {
+                await dispatchStream(s)
+                s.runsInline = false
+                if let channel = s.x.pointee.channel {
+                    if holdingRole {
+                        if !(await flushInlineBatch(half, holdingRole: &holdingRole, earned: &inlineEarned)) {
+                            failed = true
+                            break
+                        }
+                    }
+                    // Streamed after all: the writer has it, and its own hold.
+                    lock.withLock { _ in
+                        unstarted &-= 1
+                        channel.closeH2Locked(s, failed: channel.handlerFailed)
+                    }
+                } else {
+                    let data = prepareAnswer(s)
+                    let direct = lock.withLock { _ -> Bool in
+                        unstarted &-= 1
+                        if holdingRole {
+                            if continueRole(for: s, data: data) { return true }
+                        } else {
+                            if takeRole(for: s, data: data) {
+                                holdingRole = true
+                                return true
+                            }
+                        }
+                        // The writer's hold, beside the table's.
+                        s.holds &+= 1
+                        ready.append(s)
+                        wake.notifyOne()
+                        return false
+                    }
+                    if direct {
+                        frameWhole(s)
+                        s.closed = true
+                        inlineEarned &+= 1
+                    } else if holdingRole {
+                        if !(await flushInlineBatch(half, holdingRole: &holdingRole, earned: &inlineEarned)) {
+                            failed = true
+                            break
+                        }
+                    }
+                }
+                let hasMore = parts.pointee.input.count &- start >= HTTP2FrameHeader.size
+                if holdingRole && (!hasMore || wOut.readableBytes >= 16 * 1024) {
+                    if !(await flushInlineBatch(half, holdingRole: &holdingRole, earned: &inlineEarned)) {
+                        failed = true
+                        break
+                    }
+                }
+                if hasMore {
+                    if !handleFrames() {
+                        failed = true
+                        break
+                    }
+                }
+            }
+            if holdingRole {
+                if failed {
+                    holdingRole = false
+                    wOut.clear()
+                    let add = inlineEarned
+                    inlineEarned = 0
+                    lock.withLock { _ in
+                        earned &+= add
+                        releaseRole(failed: false)
+                    }
+                } else if !(await flushInlineBatch(half, holdingRole: &holdingRole, earned: &inlineEarned)) {
                     failed = true
-                    break
                 }
             }
             if failed { break }
+            if start > 0 {
+                if start == parts.pointee.input.count {
+                    parts.pointee.input.clear()
+                } else {
+                    parts.pointee.input.consume(start)
+                }
+                start = 0
+            }
             // After GOAWAY either way, the writer ends the write side once
             // every stream is answered. The reader reads on until the peer
             // closes, or the keep-alive tick: closing under bytes the peer is
@@ -630,9 +709,8 @@ final class H2Connection: @unchecked Sendable {
                 // Woken at least this often to look at idleness and stalled
                 // uploads; a read interrupted this way has read nothing.
                 let capacity = limits.readBufferSize, delay = limits.idleBufferDelay
-                let n = try await Runtime.withIOTimeout(for: limits.keepAliveTimeout) { () async throws(IOError) -> Int in
-                    try await readHoldingNothing(reader, into: &parts.pointee.input, capacity: capacity, after: delay)
-                }
+                let n = try await readHoldingNothing(reader, into: &parts.pointee.input, capacity: capacity,
+                                                     after: delay, timeout: limits.keepAliveTimeout)
                 if n == 0 { break }
             } catch let error where error == .timedOut {
                 if writeFailed.load(ordering: .relaxed) {
@@ -790,9 +868,8 @@ final class H2Connection: @unchecked Sendable {
     /// connection has failed, with GOAWAY posted.
     func handleFrames() -> Bool {
         let count = parts.pointee.input.count
-        guard count > 0 else { return true }
+        guard count > start else { return true }
         let base = parts.pointee.input.withUnsafeBytes { $0.baseAddress!.assumingMemoryBound(to: UInt8.self) }
-        start = 0
         var ok = true
         while count &- start >= HTTP2FrameHeader.size {
             let header = HTTP2FrameHeader.parse(base + start)
@@ -813,8 +890,14 @@ final class H2Connection: @unchecked Sendable {
             start &+= HTTP2FrameHeader.size &+ header.length
             if inlineStream != nil { break }
         }
-        if ok && start > 0 { parts.pointee.input.consume(start) }
-        start = 0
+        if ok && inlineStream == nil && start > 0 {
+            if start == count {
+                parts.pointee.input.clear()
+            } else {
+                parts.pointee.input.consume(start)
+            }
+            start = 0
+        }
         post()
         return ok
     }
@@ -1466,37 +1549,20 @@ final class H2Connection: @unchecked Sendable {
     /// Inlined into the reader, with the dispatch: every async call made
     /// is a hop in and a hop out, and with a task executor preference each
     /// hop takes the task's status-record lock to look the preference up.
+    /// Flushes a batch of inline-framed responses and releases the write role.
     @inline(__always)
-    func answerInline<W: AsyncWriter & ~Copyable & Sendable>(_ s: H2Stream, _ half: H2WriteHalf<W>) async {
-        await dispatchStream(s)
-        s.runsInline = false
-        if let channel = s.x.pointee.channel {
-            // Streamed after all: the writer has it, and its own hold.
-            lock.withLock { _ in
-                unstarted &-= 1
-                channel.closeH2Locked(s, failed: channel.handlerFailed)
-            }
-            return
-        }
-        let data = prepareAnswer(s)
-        let direct = lock.withLock { _ -> Bool in
-            unstarted &-= 1
-            // The writer's hold, beside the table's.
-            s.holds &+= 1
-            if takeRole(for: s, data: data) { return true }
-            ready.append(s)
-            wake.notifyOne()
-            return false
-        }
-        guard direct else { return }
-        frameWhole(s)
+    func flushInlineBatch<W: AsyncWriter & ~Copyable & Sendable>(
+        _ half: H2WriteHalf<W>, holdingRole: inout Bool, earned inlineEarned: inout Int
+    ) async -> Bool {
+        holdingRole = false
         let sent = await sendFramed(to: half)
+        let add = inlineEarned
+        inlineEarned = 0
         lock.withLock { _ in
-            earned &+= 1
-            s.closed = true
-            release(s)
+            earned &+= add
             releaseRole(failed: !sent)
         }
+        return sent
     }
 
     /// The head of `s`'s streamed answer is made: the writer frames it now,

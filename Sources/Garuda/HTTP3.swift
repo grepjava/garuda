@@ -205,11 +205,13 @@ final class QUICEndpoint: @unchecked Sendable {
     /// Streams with something for the endpoint: an answer, body bytes, an
     /// end, a task finished.
     @exclusivity(unchecked) var posted: [Unmanaged<H3Stream>] = []
+    let hasPosted = Atomic<Bool>(false)
+    let stopFlag = Atomic<Bool>(false)
     @exclusivity(unchecked) var stopRequested = false
     @exclusivity(unchecked) var graceMs: UInt64 = 0
     /// The endpoint is answering requests itself, and takes what is posted
     /// meanwhile once it is done: a post need not wake it.
-    @exclusivity(unchecked) var answering = false
+    let answering = Atomic<Bool>(false)
 
     // MARK: The endpoint task's own
 
@@ -223,6 +225,10 @@ final class QUICEndpoint: @unchecked Sendable {
     /// list they are taken into.
     @exclusivity(unchecked) var touched: [H3Connection] = []
     @exclusivity(unchecked) var servicing: [H3Connection] = []
+    @exclusivity(unchecked) var flushDirty: [H3Connection] = []
+    @exclusivity(unchecked) var flushing: [H3Connection] = []
+    @exclusivity(unchecked) var reapDirty: [H3Connection] = []
+    @exclusivity(unchecked) var timerHeap: [H3Connection] = []
     @exclusivity(unchecked) var draining: [Unmanaged<H3Stream>] = []
     /// Requests the endpoint answers itself, once the datagrams in hand are
     /// handled.
@@ -258,6 +264,9 @@ final class QUICEndpoint: @unchecked Sendable {
         posted.reserveCapacity(64)
         draining.reserveCapacity(64)
         touched.reserveCapacity(64)
+        flushDirty.reserveCapacity(64)
+        flushing.reserveCapacity(64)
+        timerHeap.reserveCapacity(64)
     }
 
     convenience init(service: HTTP3Service) {
@@ -298,6 +307,7 @@ final class QUICEndpoint: @unchecked Sendable {
             stopRequested = true
             graceMs = milliseconds(grace)
         }
+        stopFlag.store(true, ordering: .releasing)
         wake.fire()
     }
 
@@ -305,6 +315,7 @@ final class QUICEndpoint: @unchecked Sendable {
 
     func run(_ socket: borrowing UDPSocket) async {
         var batch = DatagramBatch(capacity: QUICEndpoint.batchSize, slotSize: QUICEndpoint.datagramSize)
+        var sendBatch = DatagramBatch(capacity: 64, slotSize: QUICEndpoint.datagramSize)
         var busy = false
         while true {
             var now = quicNowMs()
@@ -337,9 +348,9 @@ final class QUICEndpoint: @unchecked Sendable {
                 takePosts()
                 serviceTouched(nowMs: now)
             }
-            if await flush(socket, nowMs: now) { busy = true }
+            if await flush(socket, sendBatch: &sendBatch, nowMs: now) { busy = true }
             // After the flush: what was just sent set loss and probe timers.
-            nextTimerMs = earliestTimer(nowMs: now)
+            nextTimerMs = timerHeap.first?.timerDeadlineMs ?? UInt64.max
             if stopping && (live.isEmpty || forced && closesSent) { break }
         }
         // Whatever is left -- connections draining past the grace period, or
@@ -384,7 +395,7 @@ final class QUICEndpoint: @unchecked Sendable {
         takePosts()
         serviceTouched(nowMs: now)
         reap()
-        return lock.withLock { _ in !posted.isEmpty } || !touched.isEmpty
+        return hasPosted.load(ordering: .acquiring) || !touched.isEmpty
     }
 
     /// Notes that `connection` has something to look at.
@@ -394,6 +405,104 @@ final class QUICEndpoint: @unchecked Sendable {
             connection.touched = true
             touched.append(connection)
         }
+        markFlushDirty(connection)
+    }
+
+    /// Notes that `connection` may have datagrams or probes to send.
+    @inline(__always)
+    func markFlushDirty(_ connection: H3Connection) {
+        if !connection.inFlushDirty {
+            connection.inFlushDirty = true
+            flushDirty.append(connection)
+        }
+    }
+
+    /// Notes that `connection` is closed and ready to be reaped once idle.
+    @inline(__always)
+    func markReapDirty(_ connection: H3Connection) {
+        if !connection.inReapDirty {
+            connection.inReapDirty = true
+            reapDirty.append(connection)
+        }
+    }
+
+    // MARK: Intrusive timer min-heap
+
+    @inline(__always)
+    func updateTimer(_ c: H3Connection, nowMs now: UInt64) {
+        let deadline = c.quic.isClosed ? UInt64.max : (c.quic.nextTimeout(nowMs: now) ?? UInt64.max)
+        if deadline == c.timerDeadlineMs { return }
+        if deadline == UInt64.max {
+            removeTimer(c)
+            return
+        }
+        let prev = c.timerDeadlineMs
+        c.timerDeadlineMs = deadline
+        if c.timerHeapIndex < 0 {
+            let idx = timerHeap.count
+            c.timerHeapIndex = idx
+            timerHeap.append(c)
+            siftUp(idx)
+        } else if deadline < prev {
+            siftUp(c.timerHeapIndex)
+        } else {
+            siftDown(c.timerHeapIndex)
+        }
+    }
+
+    func removeTimer(_ c: H3Connection) {
+        let idx = c.timerHeapIndex
+        guard idx >= 0 else { return }
+        c.timerHeapIndex = -1
+        c.timerDeadlineMs = .max
+        let last = timerHeap.removeLast()
+        if idx < timerHeap.count {
+            timerHeap[idx] = last
+            last.timerHeapIndex = idx
+            siftDown(idx)
+            siftUp(last.timerHeapIndex)
+        }
+    }
+
+    @inline(__always)
+    private func siftUp(_ start: Int) {
+        var i = start
+        let item = timerHeap[i]
+        let key = item.timerDeadlineMs
+        while i > 0 {
+            let parent = (i &- 1) >> 1
+            let p = timerHeap[parent]
+            if p.timerDeadlineMs <= key { break }
+            timerHeap[i] = p
+            p.timerHeapIndex = i
+            i = parent
+        }
+        timerHeap[i] = item
+        item.timerHeapIndex = i
+    }
+
+    @inline(__always)
+    private func siftDown(_ start: Int) {
+        let count = timerHeap.count
+        var i = start
+        let item = timerHeap[i]
+        let key = item.timerDeadlineMs
+        while true {
+            let left = (i << 1) &+ 1
+            if left >= count { break }
+            var smallest = left
+            let right = left &+ 1
+            if right < count && timerHeap[right].timerDeadlineMs < timerHeap[left].timerDeadlineMs {
+                smallest = right
+            }
+            let child = timerHeap[smallest]
+            if key <= child.timerDeadlineMs { break }
+            timerHeap[i] = child
+            child.timerHeapIndex = i
+            i = smallest
+        }
+        timerHeap[i] = item
+        item.timerHeapIndex = i
     }
 
     func serviceTouched(nowMs now: UInt64) {
@@ -404,57 +513,79 @@ final class QUICEndpoint: @unchecked Sendable {
             for connection in servicing {
                 connection.touched = false
                 connection.handleEvents(nowMs: now)
+                if connection.quic.hasOutput || connection.quic.hasProbes { markFlushDirty(connection) }
+                if connection.quic.isClosed { markReapDirty(connection) }
+                updateTimer(connection, nowMs: now)
             }
             servicing.removeAll(keepingCapacity: true)
         }
     }
 
-    /// Runs the timers that are due.
+    /// Runs only the timers that are due, popped from the intrusive min-heap.
     func runTimers(nowMs now: UInt64) {
-        guard now >= nextTimerMs else { return }
-        for connection in live {
-            let quic = connection.quic
+        while let top = timerHeap.first, top.timerDeadlineMs <= now {
+            removeTimer(top)
+            let quic = top.quic
             if let at = quic.nextTimeout(nowMs: now), now >= at {
                 quic.onTimeout(nowMs: now)
-                touch(connection)
+                touch(top)
             }
+            if quic.isClosed { markReapDirty(top) }
+            updateTimer(top, nowMs: now)
         }
-    }
-
-    /// When the next QUIC timer is due; `UInt64.max` for none.
-    func earliestTimer(nowMs now: UInt64) -> UInt64 {
-        var earliest = UInt64.max
-        for connection in live {
-            if let at = connection.quic.nextTimeout(nowMs: now), at < earliest { earliest = at }
-        }
-        return earliest
     }
 
     /// Takes what the request tasks posted.
     func takePosts() {
-        lock.withLock { _ in swap(&posted, &draining) }
+        guard hasPosted.load(ordering: .acquiring) else { return }
+        lock.withLock { _ in
+            hasPosted.store(false, ordering: .relaxed)
+            swap(&posted, &draining)
+        }
         guard !draining.isEmpty else { return }
-        for stream in draining { stream.takeUnretainedValue().connection.posted(stream.takeUnretainedValue()) }
+        for stream in draining {
+            let s = stream.takeUnretainedValue()
+            s.connection.posted(s)
+        }
         draining.removeAll(keepingCapacity: true)
     }
 
     /// Lets go of connections that are closed and whose tasks have all
-    /// ended.
+    /// ended, scanning only the dirty reap list.
     func reap() {
+        guard !reapDirty.isEmpty else { return }
         var i = 0
-        while i < live.count {
-            let connection = live[i]
+        while i < reapDirty.count {
+            let connection = reapDirty[i]
             if connection.quic.isClosed {
                 connection.closeHTTP()
                 if connection.tasks == 0 {
+                    removeTimer(connection)
                     if connections[connection.localCID] === connection { connections[connection.localCID] = nil }
                     if connections[connection.originalDCID] === connection {
                         connections[connection.originalDCID] = nil
                     }
-                    live.swapAt(i, live.count - 1)
-                    live.removeLast()
+                    let idx = connection.liveIndex
+                    if idx >= 0 && idx < live.count {
+                        let lastIdx = live.count &- 1
+                        if idx != lastIdx {
+                            let moved = live[lastIdx]
+                            live[idx] = moved
+                            moved.liveIndex = idx
+                        }
+                        live.removeLast()
+                        connection.liveIndex = -1
+                    }
+                    connection.inReapDirty = false
+                    reapDirty.swapAt(i, reapDirty.count &- 1)
+                    reapDirty.removeLast()
                     continue
                 }
+            } else {
+                connection.inReapDirty = false
+                reapDirty.swapAt(i, reapDirty.count &- 1)
+                reapDirty.removeLast()
+                continue
             }
             i &+= 1
         }
@@ -464,11 +595,15 @@ final class QUICEndpoint: @unchecked Sendable {
     /// left to answer, or when the grace period is up.
     func checkShutdown(nowMs now: UInt64) {
         if !stopping {
+            guard stopFlag.load(ordering: .acquiring) else { return }
             let (requested, grace) = lock.withLock { _ in (stopRequested, graceMs) }
             guard requested else { return }
             stopping = true
             stopDeadlineMs = now &+ grace
-            for connection in live { connection.goaway() }
+            for connection in live {
+                connection.goaway()
+                markFlushDirty(connection)
+            }
         }
         if now >= stopDeadlineMs {
             // Once: the deadline is not waited for again.
@@ -477,6 +612,9 @@ final class QUICEndpoint: @unchecked Sendable {
         }
         for connection in live where !connection.quic.isClosed {
             connection.closeIfDone(force: forced)
+            if connection.quic.hasOutput || connection.quic.hasProbes { markFlushDirty(connection) }
+            if connection.quic.isClosed { markReapDirty(connection) }
+            updateTimer(connection, nowMs: now)
         }
     }
 
@@ -549,6 +687,7 @@ final class QUICEndpoint: @unchecked Sendable {
                                       localCID: localCID, originalDCID: header.dcid)
         connections[localCID] = connection
         connections[header.dcid] = connection
+        connection.liveIndex = live.count
         live.append(connection)
         quic.receive(p, n, ecn: ecn, nowMs: now)
         touch(connection)
@@ -596,56 +735,85 @@ final class QUICEndpoint: @unchecked Sendable {
 
     /// Sends what every connection has to say. True when a connection was
     /// cut short of its turn, and still has more.
-    func flush(_ socket: borrowing UDPSocket, nowMs now: UInt64) async -> Bool {
+    func flush(_ socket: borrowing UDPSocket, sendBatch: inout DatagramBatch, nowMs now: UInt64) async -> Bool {
         if !replies.isEmpty {
             let sending = replies
             replies.removeAll(keepingCapacity: true)
             for reply in sending {
-                // Nothing is pending between flushes: the buffer is free.
-                let n = reply.bytes.count
-                reply.bytes.withUnsafeBufferPointer { sendBuffer.update(from: $0.baseAddress!, count: n) }
-                _ = try? await socket.send(segments: UnsafeRawBufferPointer(start: sendBuffer, count: n),
-                                           segmentSize: n, to: reply.to, from: reply.from)
+                let bytes = reply.bytes
+                let queued = bytes.withUnsafeBytes { raw in
+                    sendBatch.append(raw, to: reply.to, from: reply.from)
+                }
+                if !queued {
+                    await flushSendBatch(socket, &sendBatch)
+                    _ = bytes.withUnsafeBytes { raw in
+                        sendBatch.append(raw, to: reply.to, from: reply.from)
+                    }
+                }
             }
         }
         var more = false
-        for connection in live where connection.quic.hasOutput {
-            if await writeAll(connection, socket, nowMs: now) { more = true }
+        if !flushDirty.isEmpty {
+            swap(&flushDirty, &flushing)
+            for connection in flushing {
+                connection.inFlushDirty = false
+                var connMore = false
+                if connection.quic.hasOutput {
+                    if await writeAll(connection, socket, sendBatch: &sendBatch, nowMs: now) {
+                        more = true
+                        connMore = true
+                    }
+                }
+                if connection.quic.hasProbes {
+                    await sendProbes(connection, socket, sendBatch: &sendBatch, nowMs: now)
+                }
+                if connMore || connection.quic.hasOutput || connection.quic.hasProbes {
+                    markFlushDirty(connection)
+                }
+                if connection.quic.isClosed { markReapDirty(connection) }
+                updateTimer(connection, nowMs: now)
+            }
+            flushing.removeAll(keepingCapacity: true)
         }
-        for connection in live where connection.quic.hasProbes {
-            await sendProbes(connection, socket, nowMs: now)
-        }
+        await flushSendBatch(socket, &sendBatch)
         return more
+    }
+
+    private func flushSendBatch(_ socket: borrowing UDPSocket, _ sendBatch: inout DatagramBatch) async {
+        guard !sendBatch.isEmpty else { return }
+        do {
+            try await socket.send(sendBatch)
+        } catch {
+            Log.debug("quic: send batch failed: \(error)")
+        }
+        sendBatch.removeAll()
     }
 
     /// Sends what a connection owes addresses other than its peer's: the
     /// challenges that validate a move, and the answers to probes, which go
     /// back the way they came. One datagram each: they are rare.
-    private func sendProbes(_ connection: H3Connection, _ socket: borrowing UDPSocket, nowMs now: UInt64) async {
+    private func sendProbes(_ connection: H3Connection, _ socket: borrowing UDPSocket,
+                            sendBatch: inout DatagramBatch, nowMs now: UInt64) async {
         for _ in 0..<QUICEndpoint.maxSegments {
             let (n, path) = connection.quic.nextProbeDatagram(sendBuffer, QUICEndpoint.datagramSize, nowMs: now)
             if n == 0 { break }
             guard let to = connection.paths.first(where: { $0.id == path }) else { continue }
-            do {
-                _ = try await socket.send(segments: UnsafeRawBufferPointer(start: sendBuffer, count: n),
-                                          segmentSize: n, to: to.peer, from: to.local)
-            } catch {
-                Log.debug("quic: send failed: \(error)")
+            let raw = UnsafeRawBufferPointer(start: sendBuffer, count: n)
+            if !sendBatch.append(raw, to: to.peer, from: to.local) {
+                await flushSendBatch(socket, &sendBatch)
+                _ = sendBatch.append(raw, to: to.peer, from: to.local)
             }
         }
     }
 
     /// Builds a connection's datagrams straight into `sendBuffer`, back to
-    /// back, and sends each run of equal-sized ones with a single segmented
-    /// send. A connection moving data produces full-size datagrams one after
-    /// another, all to one address, and one system call each costs a route
-    /// lookup and a wake-up of the receiver apiece. A run ends at a datagram
-    /// shorter than the ones before it (the kernel allows the last to be
-    /// short), at one longer (it cannot join, so it starts the next run), or
-    /// at `maxSegments`. True when the turn ran out before the connection
-    /// did.
+    /// back. Multi-datagram runs to a single peer use UDP GSO (`send(segments:)`);
+    /// single datagrams are batched across connections into `sendBatch` and sent
+    /// together via `sendmmsg` (`socket.send(sendBatch)`). True when the turn
+    /// ran out before the connection did.
     @discardableResult
-    func writeAll(_ connection: H3Connection, _ socket: borrowing UDPSocket, nowMs now: UInt64) async -> Bool {
+    func writeAll(_ connection: H3Connection, _ socket: borrowing UDPSocket,
+                  sendBatch: inout DatagramBatch, nowMs now: UInt64) async -> Bool {
         var remaining = datagramsPerTurn
         while remaining > 0 {
             remaining &-= 1
@@ -662,7 +830,7 @@ final class QUICEndpoint: @unchecked Sendable {
                 pendingSegment = n
             } else if n > pendingSegment {
                 let held = pendingLength
-                await sendPending(socket, length: held)
+                await sendPending(socket, sendBatch: &sendBatch, length: held)
                 sendBuffer.update(from: sendBuffer + held, count: n)
                 pendingPeer = connection.peer
                 pendingLocal = connection.local
@@ -671,23 +839,31 @@ final class QUICEndpoint: @unchecked Sendable {
             pendingLength &+= n
             pendingCount &+= 1
             if n < pendingSegment || pendingCount == QUICEndpoint.maxSegments {
-                await sendPending(socket, length: pendingLength)
+                await sendPending(socket, sendBatch: &sendBatch, length: pendingLength)
             }
         }
-        await sendPending(socket, length: pendingLength)
+        await sendPending(socket, sendBatch: &sendBatch, length: pendingLength)
         return remaining == 0
     }
 
-    /// Sends the run at the front of `sendBuffer`. A run the socket refuses
-    /// -- an ICMP error for that peer, say -- is lost, and loss recovery
-    /// sends its contents again.
-    private func sendPending(_ socket: borrowing UDPSocket, length: Int) async {
+    /// Sends the run at the front of `sendBuffer`. A single datagram joins
+    /// `sendBatch` (`sendmmsg`); a multi-datagram run goes via UDP GSO.
+    private func sendPending(_ socket: borrowing UDPSocket, sendBatch: inout DatagramBatch, length: Int) async {
+        let count = pendingCount
         defer {
             pendingLength = 0
             pendingCount = 0
         }
         guard length > 0, let peer = pendingPeer else { return }
         let bytes = UnsafeRawBufferPointer(start: sendBuffer, count: length)
+        if count == 1 {
+            if !sendBatch.append(bytes, to: peer, from: pendingLocal) {
+                await flushSendBatch(socket, &sendBatch)
+                _ = sendBatch.append(bytes, to: peer, from: pendingLocal)
+            }
+            return
+        }
+        if !sendBatch.isEmpty { await flushSendBatch(socket, &sendBatch) }
         do {
             try await socket.send(segments: bytes, segmentSize: pendingSegment, to: peer, from: pendingLocal)
         } catch {

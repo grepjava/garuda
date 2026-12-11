@@ -75,22 +75,38 @@ final class CertificateStore: Sendable {
     /// --tls-ciphers, or nil for the library's.
     let ciphers: String?
     private let entries: Mutex<[Entry]>
-    /// The context every handshake starts in; its hook picks the real one.
-    private(set) nonisolated(unsafe) var handshakeContext: TLSContext!
+    /// Fixed context when serving a single non-reloadable certificate (no lock, no SNI callback).
+    private let fixedContext: TLSContext?
+    /// Multi-certificate SNI dispatch context, or nil for single-certificate stores.
+    private nonisolated(unsafe) var sniContext: TLSContext?
+
+    /// The context to start a TLS handshake with.
+    var handshakeContext: TLSContext {
+        if let fixedContext { return fixedContext }
+        if let sniContext { return sniContext }
+        return entries.withLock { $0[0].context }
+    }
 
     /// Loads `files`, offering `protocols` by ALPN. Throws what is wrong with
     /// a file, a pair, or a key that does not match its certificate.
-    init(files: [TLSCertificateFiles], protocols: [String], ticketKey: [UInt8]?, ciphers: String? = nil) throws {
+    init(files: [TLSCertificateFiles], protocols: [String], ticketKey: [UInt8]?, ciphers: String? = nil,
+         reloadable: Bool = true) throws {
         precondition(!files.isEmpty, "TLS with no certificate")
         self.files = files
         self.protocols = protocols
         self.ticketKey = ticketKey
         self.ciphers = ciphers
-        entries = Mutex(try CertificateStore.load(files, protocols: protocols, ticketKey: ticketKey, ciphers: ciphers))
-        let first = entries.withLock { $0[0] }
-        var configuration = first.context.configuration
-        configuration.selectContext = { [unowned self] hello in self.context(for: hello.serverName) }
-        handshakeContext = try TLSContext(configuration)
+        let loaded = try CertificateStore.load(files, protocols: protocols, ticketKey: ticketKey, ciphers: ciphers)
+        entries = Mutex(loaded)
+        if loaded.count == 1 {
+            fixedContext = reloadable ? nil : loaded[0].context
+            sniContext = nil
+        } else {
+            fixedContext = nil
+            var configuration = loaded[0].context.configuration
+            configuration.selectContext = { [unowned self] hello in self.context(for: hello.serverName) }
+            sniContext = try TLSContext(configuration)
+        }
     }
 
     private static func load(_ files: [TLSCertificateFiles], protocols: [String],
@@ -242,8 +258,10 @@ func serveTLSConnection(_ stream: consuming TCPStream, _ store: CertificateStore
                         app: CompiledApplication, limits: ConnectionLimits, http2: HTTP2Service?) async {
     let peer = socketPeer(stream)
     guard let secured = await handshake(stream, store, handshakeTimeout: handshakeTimeout) else { return }
-    let h2 = http2 != nil && secured.applicationProtocol == "h2"
-    await serveConnection(secured, app: app, limits: limits, peer: peer, secure: true, http2: http2,
+    let alpn = secured.applicationProtocol
+    let h2 = http2 != nil && alpn == "h2"
+    let useH2 = (!limits.http2.only && alpn == "http/1.1") ? nil : http2
+    await serveConnection(secured, app: app, limits: limits, peer: peer, secure: true, http2: useH2,
                           negotiatedH2: h2,
                           halves: { $0.split() },
                           close: { secured in _ = try? await secured.close() },

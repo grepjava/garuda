@@ -188,6 +188,8 @@ struct Exchange: ~Copyable {
     /// When dispatch began, in monotonic nanoseconds, when something is timing
     /// the request; 0 otherwise.
     @usableFromInline var started: UInt64 = 0
+    /// Request counter on this connection for lightweight cost sampling (not reset).
+    @usableFromInline var sampleTick: UInt32 = 0
     /// Why the route answered 5xx on its own account, for the response
     /// observers (ResponseObservers.swift).
     @usableFromInline var failure: String?
@@ -238,7 +240,7 @@ struct Exchange: ~Copyable {
         answered = false
         committed = false
         if !context.isEmpty { context.clear() }
-        if !sendHooks.isEmpty { sendHooks = [] }
+        if !sendHooks.isEmpty { sendHooks.removeAll(keepingCapacity: true) }
         if touchedStream { resetStream() }
         if compress {
             acceptedCoding = .identity
@@ -327,6 +329,22 @@ struct Exchange: ~Copyable {
         responseHeaders.write(name.utf8Start, 12)
         if count > 0 { responseHeaders.write(v, count) }
         return true
+    }
+
+    /// Adds a known-valid compile-time `content-type: value` without re-validating bytes.
+    @usableFromInline
+    mutating func addTrustedContentType(_ value: StaticString) {
+        guard !committed else { return }
+        let count = value.utf8CodeUnitCount
+        hasContentType = true
+        let name: StaticString = "content-type"
+        responseHeaders.reserve(16 &+ count)
+        responseHeaders.writeByte(12)
+        responseHeaders.writeByte(0)
+        responseHeaders.writeByte(UInt8(truncatingIfNeeded: count))
+        responseHeaders.writeByte(UInt8(truncatingIfNeeded: count >> 8))
+        responseHeaders.write(name.utf8Start, 12)
+        if count > 0 { responseHeaders.write(value.utf8Start, count) }
     }
 
     /// Answers: the status, and a copy of the body. Only the first answer

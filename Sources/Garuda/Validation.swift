@@ -301,9 +301,14 @@ extension Validation {
     /// The rules of whatever was just decoded, when its type has any. `Body`,
     /// `Query` and `Form` call this; the conformance is what makes a type
     /// validated, so a type without one need do nothing to opt out.
+    static func needsCheck<Value>(_ type: Value.Type) -> Bool {
+        // Classes may have subclasses conforming to `Validated` even when the
+        // static base type does not; value types cannot be subclassed.
+        if Value.self is AnyClass { return true }
+        return hasRules.holds(type)
+    }
+
     static func check<Value>(_ value: Value) throws {
-        // The dynamic type, so that a subclass with rules is still found,
-        // exactly as the cast alone would have found it.
         guard hasRules.holds(type(of: value)), let validated = value as? any Validated else { return }
         let problems = validated.validationProblems
         guard problems.isEmpty else { throw ValidationError(problems) }

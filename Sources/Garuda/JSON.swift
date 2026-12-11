@@ -57,14 +57,11 @@ public enum JSONCoder {
     /// The JSON bytes for `value`, appended to `buffer`. For a response that
     /// is written straight into the connection's own buffer.
     static func encode(_ value: some Encodable, into buffer: inout ByteBuffer) throws {
-        // A type with a writer of its own writes itself. JSONFastPath.swift.
-        if let written = try JSONFastPath.bytes(value) {
-            written.withUnsafeBufferPointer { bytes in
-                guard let base = bytes.baseAddress, bytes.count > 0 else { return }
-                buffer.write(base, bytes.count)
-            }
-            return
+        // A type with a writer of its own writes directly into `buffer`.
+        let wroteFast = try withUnsafeMutablePointer(to: &buffer) { ptr in
+            try JSONFastPath.write(value, into: ptr)
         }
+        if wroteFast { return }
         let writer = JSONWriter()
         defer { writer.destroy() }
         try value.encode(to: JSONEncoding(writer: writer, level: -1, key: nil, path: .root))
@@ -72,16 +69,13 @@ public enum JSONCoder {
     }
 
     /// Encodes `value` with `writer`, which is reset first and kept by the
-    /// caller for the next document; `body` is lent the bytes. For a worker's
-    /// JSON answers, which otherwise made a writer, a buffer and its
-    /// bookkeeping for every one.
+    /// caller for the next document; `body` is lent the bytes.
     static func encode<R>(_ value: some Encodable, with writer: JSONWriter,
                           _ body: (UnsafePointer<UInt8>?, Int) throws -> R) throws -> R {
-        // A type with a writer of its own writes itself. JSONFastPath.swift.
         if try JSONFastPath.write(value, into: &writer.fast) {
-            return try writer.fast.bytes.withUnsafeBufferPointer {
-                try body($0.baseAddress, $0.count)
-            }
+            defer { writer.trim() }
+            let count = writer.fast.bufferPtr.pointee.readableBytes
+            return try body(count > 0 ? UnsafePointer(writer.fast.bufferPtr.pointee.readPointer) : nil, count)
         }
         writer.reset()
         defer { writer.trim() }
@@ -103,30 +97,18 @@ final class JSONWriter {
         var closing: UInt8 { self == .object ? 0x7D : 0x5D }
     }
 
-    // Unchecked: a writer belongs to one `encode` on one thread, and the
-    // runtime's check on every access to these was a few percent of encoding
-    // an answer.
     @exclusivity(unchecked) private var buffer = ByteBuffer()
-    /// Where a type that writes its own JSON writes it. Kept with the
-    /// writer so that a worker reuses one buffer for its answers and two
-    /// threads never share one. JSONFastPath.swift.
     @exclusivity(unchecked) var fast = JSONOutput()
-    /// The containers still open, outermost first.
     @exclusivity(unchecked) private var open: [Kind] = []
-    /// Whether each open container has had an element written into it.
     @exclusivity(unchecked) private var wrote: [Bool] = []
-    /// The first failure from a call that could not throw, such as
-    /// `Encoder.container(keyedBy:)`. Thrown by `finish`.
     @exclusivity(unchecked) private var failure: JSONError? = nil
 
-    /// The level a container just begun writes its elements at.
     var currentLevel: Int { open.count - 1 }
 
     func destroy() {
         buffer.destroy()
     }
 
-    /// Ready for a new document, keeping what has been allocated.
     func reset() {
         buffer.clear()
         open.removeAll(keepingCapacity: true)
@@ -134,21 +116,17 @@ final class JSONWriter {
         failure = nil
     }
 
-    /// Lets go of a buffer one large document grew, so a kept writer does not
-    /// hold it for ever.
     func trim() {
         if buffer.allocatedCapacity > 64 * 1024 { buffer.destroy() }
+        if fast.allocatedCapacity > 64 * 1024 { fast = JSONOutput() }
     }
 
-    /// Everything still open, closed, and the bytes lent to `body`.
     func finish<R>(_ body: (UnsafePointer<UInt8>?, Int) throws -> R) throws -> R {
         try close()
         let count = buffer.readableBytes
         return try body(count > 0 ? UnsafePointer(buffer.readPointer) : nil, count)
     }
 
-    /// Opens a container inside the container at `level`, and returns the
-    /// level its own elements are written at.
     @discardableResult
     func begin(_ kind: Kind, level: Int, key: String?) -> Int {
         guard open.count < JSONCoder.depthLimit else {
@@ -191,9 +169,6 @@ final class JSONWriter {
             return
         }
         prepare(level: level, key: key)
-        // The standard library's own description is the shortest form that
-        // reads back as the same value, and it is always valid JSON for a
-        // finite Double: digits, an optional sign, a point, an exponent.
         var text = String(value)
         text.withUTF8 { buffer.write($0.baseAddress!, $0.count) }
     }
@@ -203,7 +178,6 @@ final class JSONWriter {
         writeString(value)
     }
 
-    /// Everything still open, closed, and the bytes.
     func finish() throws -> [UInt8] {
         try close()
         guard buffer.readableBytes > 0 else { return [] }
@@ -216,8 +190,6 @@ final class JSONWriter {
         out.write(buffer.readPointer, buffer.readableBytes)
     }
 
-    /// An encoder that wrote nothing at all -- a value with no container --
-    /// still owes its parent a value.
     var isEmpty: Bool { buffer.readableBytes == 0 }
 
     func record(_ error: JSONError) {
@@ -236,9 +208,6 @@ final class JSONWriter {
         buffer.writeByte(kind.closing)
     }
 
-    /// Makes room for one element inside the container at `level` (-1 at the
-    /// top level): closes anything open deeper, writes the separator the
-    /// container needs, and writes `key` for an object.
     private func prepare(level: Int, key: String?) {
         while open.count > level + 1 { closeLast() }
         if level >= 0 && level < wrote.count {
@@ -255,7 +224,6 @@ final class JSONWriter {
 
     private func writeInteger(_ value: Int64) {
         if value < 0 {
-            // Negated as a magnitude, so Int64.min does not overflow.
             writeUnsigned(UInt64(bitPattern: value).twosComplementMagnitude, negative: true)
         } else {
             writeUnsigned(UInt64(value), negative: false)
@@ -263,8 +231,6 @@ final class JSONWriter {
     }
 
     private func writeUnsigned(_ value: UInt64, negative: Bool) {
-        // Formatted backwards into room on the stack, then written in one go:
-        // an integer is the commonest thing an answer holds.
         withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 21) { digits in
             var start = 21
             var v = value
@@ -281,15 +247,11 @@ final class JSONWriter {
         }
     }
 
-    /// A JSON string: the quotes, the two escapes that must be escaped, and
-    /// the control characters. Everything else, UTF-8 included, is passed
-    /// through as it came.
     private func writeString(_ value: String) {
         var value = value
         value.withUTF8 { bytes in
             buffer.reserve(bytes.count + 2)
             buffer.writeByte(0x22)
-            // Most strings need nothing escaped, and go in with one copy.
             if !bytes.contains(where: { $0 < 0x20 || $0 == 0x22 || $0 == 0x5C }) {
                 if let base = bytes.baseAddress { buffer.write(base, bytes.count) }
                 buffer.reserve(1)
@@ -326,6 +288,5 @@ final class JSONWriter {
 }
 
 extension UInt64 {
-    /// The magnitude of the negative `Int64` with this bit pattern.
     fileprivate var twosComplementMagnitude: UInt64 { ~self &+ 1 }
 }

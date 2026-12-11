@@ -47,6 +47,16 @@ final class H3Connection {
     let originalDCID: QUICConnectionID
     /// On the endpoint's list of connections to look at.
     var touched = false
+    /// On the endpoint's dirty-flush list.
+    var inFlushDirty = false
+    /// On the endpoint's dirty-reap list.
+    var inReapDirty = false
+    /// Index in `endpoint.live` for O(1) swap-remove.
+    var liveIndex = -1
+    /// Index in `endpoint.timerHeap`, or -1 when not scheduled.
+    var timerHeapIndex = -1
+    /// Deadline currently stored in `endpoint.timerHeap`.
+    var timerDeadlineMs: UInt64 = .max
 
     // MARK: HTTP/3
 
@@ -983,6 +993,8 @@ final class H3Connection {
         } else if !s.inTable && !s.taskActive {
             recycle(s)
         }
+        if quic.hasOutput || quic.hasProbes { endpoint.markFlushDirty(self) }
+        if quic.isClosed { endpoint.markReapDirty(self) }
     }
 
     /// Moves what `s` has to send onto its QUIC stream, as far as the
@@ -1015,7 +1027,15 @@ final class H3Connection {
             let length = s.bodyLength
             if s.bodySent < length && room > 0 {
                 let n = min(room, length &- s.bodySent)
-                quic.send(s.id, s.x.pointee.responseBody.readPointer + s.bodySent, n, fin: false)
+                if let held = s.x.pointee.heldBody {
+                    held.withUnsafeBufferPointer { buf in
+                        if let base = buf.baseAddress {
+                            quic.send(s.id, base + s.bodySent, n, fin: false)
+                        }
+                    }
+                } else {
+                    quic.send(s.id, s.x.pointee.responseBody.readPointer + s.bodySent, n, fin: false)
+                }
                 s.bodySent &+= n
             }
             // A body short of its declared length is reset, not ended: a FIN

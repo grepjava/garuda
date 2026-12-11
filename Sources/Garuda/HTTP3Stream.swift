@@ -148,6 +148,7 @@ final class H3Stream: @unchecked Sendable {
     /// A streamed body's compressed bytes, before they are framed.
     @exclusivity(unchecked) var scratch = ByteBuffer()
     @exclusivity(unchecked) var dates = DateCache()
+    @exclusivity(unchecked) var fieldCache = QPACKFieldCache()
 
     init(connection: H3Connection, endpoint: QUICEndpoint, maxHeaders: Int) {
         self.connection = connection
@@ -189,7 +190,8 @@ extension QUICEndpoint {
         s.queued = true
         let first = posted.isEmpty
         posted.append(Unmanaged.passUnretained(s))
-        if first && !answering { wake.fire() }
+        hasPosted.store(true, ordering: .releasing)
+        if first && !answering.load(ordering: .relaxed) { wake.fire() }
     }
 
     /// Whether `s` is answered by the endpoint rather than in a task of its
@@ -220,12 +222,13 @@ extension QUICEndpoint {
     func answerInline() async {
         let list = inline
         inline.removeAll(keepingCapacity: true)
-        lock.withLock { _ in answering = true }
+        answering.store(true, ordering: .relaxed)
         for s in list {
-            let wanted = lock.withLock { _ -> Bool in
-                s.runsInline = true
-                return !s.reset
-            }
+            // Only the endpoint task mutates `s.reset` and runs `answerInline`,
+            // so checking `s.reset` and answering non-streamed responses needs
+            // no mutex acquisition.
+            s.runsInline = true
+            let wanted = !s.reset
             if wanted { await dispatchStream(s) }
             if let channel = s.x.pointee.channel {
                 lock.withLock { _ in
@@ -236,16 +239,19 @@ extension QUICEndpoint {
                 }
                 continue
             }
-            let framing = wanted && lock.withLock { _ in !s.reset }
-            if framing { frameWhole(s) }
-            lock.withLock { _ in
-                s.runsInline = false
-                if framing && !s.reset { s.answerReady = true }
-                s.taskDone = true
-                post(s)
+            if wanted && !s.reset { frameWhole(s) }
+            s.runsInline = false
+            if wanted && !s.reset { s.answerReady = true }
+            s.taskDone = true
+            // Fast path: deliver straight to the connection on the endpoint
+            // task without round-tripping through `lock` + `posted`.
+            if !s.queued {
+                s.connection.posted(s)
+            } else {
+                lock.withLock { _ in post(s) }
             }
         }
-        lock.withLock { _ in answering = false }
+        answering.store(false, ordering: .relaxed)
     }
 
     /// The stream's task (HTTP2Pool.swift): the handler, which a reset
@@ -405,32 +411,42 @@ extension QUICEndpoint {
         encoder.begin(into: &s.block)
         encoder.encodeStatus(status, into: &s.block)
         let kinds = x.pointee.headerKinds
-        if !kinds.contains(.date) { qpack(encoder, "date", UnsafePointer(s.dates.bytes), s.dates.count, &s.block) }
+        if !kinds.contains(.date) {
+            let name: StaticString = "date"
+            s.fieldCache.encode(encoder, name.utf8Start, name.utf8CodeUnitCount,
+                                UnsafePointer(s.dates.bytes), s.dates.count, into: &s.block)
+        }
         if !kinds.contains(.server) {
+            let name: StaticString = "server"
             let server: StaticString = "garuda"
-            qpack(encoder, "server", server.utf8Start, server.utf8CodeUnitCount, &s.block)
+            s.fieldCache.encode(encoder, name.utf8Start, name.utf8CodeUnitCount,
+                                server.utf8Start, server.utf8CodeUnitCount, into: &s.block)
         }
         if let hsts = x.pointee.serverFields?.hsts, !kinds.contains(.hsts) {
-            hsts.withUnsafeBufferPointer { qpack(encoder, "strict-transport-security", $0.baseAddress!, $0.count, &s.block) }
+            let name: StaticString = "strict-transport-security"
+            hsts.withUnsafeBufferPointer {
+                s.fieldCache.encode(encoder, name.utf8Start, name.utf8CodeUnitCount,
+                                    $0.baseAddress!, $0.count, into: &s.block)
+            }
         }
         // --request-id's, unless the handler set its own (RequestID.swift).
         if x.pointee.requestID.readableBytes > 0 && !kinds.contains(.requestID) {
             qpack(encoder, "x-request-id", x.pointee.requestID.readPointer, x.pointee.requestID.readableBytes, &s.block)
         }
+        let hasManaged = !kinds.intersection([.contentLength, .transferEncoding, .connection]).isEmpty
         x.pointee.forEachResponseHeader { name, value in
-            let kind = HTTPResponseWriter.classify(name)
-            // Length is where the stream ends, and a connection's management
-            // has no meaning on a stream.
-            if kind == .contentLength || kind == .transferEncoding || kind == .connection { return }
+            if hasManaged {
+                let kind = HTTPResponseWriter.classify(name)
+                // Length is where the stream ends, and a connection's management
+                // has no meaning on a stream.
+                if kind == .contentLength || kind == .transferEncoding || kind == .connection { return }
+            }
             if HTTP2.isConnectionSpecific(name.base, name.count) { return }
-            encoder.encode(name: name.base, nameLength: name.count, value: value.count > 0 ? value.base : emptyBlock,
-                           valueLength: value.count, into: &s.block)
+            s.fieldCache.encode(encoder, name.base, name.count, value.count > 0 ? value.base : emptyBlock,
+                                value.count, into: &s.block)
         }
         if length >= 0 {
-            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 24) { digits in
-                let n = writeDecimal(length, digits.baseAddress!)
-                qpack(encoder, "content-length", UnsafePointer(digits.baseAddress!), n, &s.block)
-            }
+            encodeQPACKContentLength(length, into: &s.block)
         }
         out.writeVarint(HTTP3FrameType.headers)
         out.writeVarint(UInt64(s.block.readableBytes))
@@ -444,4 +460,106 @@ private func qpack(_ encoder: QPACKEncoder, _ name: StaticString, _ value: Unsaf
                    _ block: inout ByteBuffer) {
     encoder.encode(name: name.utf8Start, nameLength: name.utf8CodeUnitCount, value: count > 0 ? value : emptyBlock,
                    valueLength: count, into: &block)
+}
+
+/// Per-stream QPACK encoded field cache (mirrors `H2FieldCache` in HTTP2Writer.swift):
+/// caches repeated headers (`date`, `server`, `content-type`, `strict-transport-security`)
+/// as their encoded QPACK bytes so warm HTTP/3 requests avoid O(99) static table
+/// lookups and Huffman passes.
+struct QPACKFieldCache: ~Copyable {
+    static let slots = 8
+    static let slotSize = 384
+    static let maxKey = 128
+
+    struct Entry {
+        var nameLength = 0
+        var valueLength = -1
+        var encodedLength = 0
+    }
+
+    let storage: UnsafeMutablePointer<UInt8>
+    let entries: UnsafeMutablePointer<Entry>
+    var next = 0
+
+    init() {
+        storage = .allocate(capacity: QPACKFieldCache.slots * QPACKFieldCache.slotSize)
+        entries = .allocate(capacity: QPACKFieldCache.slots)
+        entries.initialize(repeating: Entry(), count: QPACKFieldCache.slots)
+    }
+
+    deinit {
+        storage.deallocate()
+        entries.deallocate()
+    }
+
+    mutating func encode(_ encoder: QPACKEncoder, _ name: UnsafePointer<UInt8>, _ nameLength: Int,
+                         _ value: UnsafePointer<UInt8>, _ valueLength: Int, into block: inout ByteBuffer) {
+        var i = 0
+        while i < QPACKFieldCache.slots {
+            let e = entries[i]
+            if e.nameLength == nameLength && e.valueLength == valueLength {
+                let slot = storage + (i &* QPACKFieldCache.slotSize)
+                if memcmp(slot, name, nameLength) == 0
+                    && (valueLength == 0 || memcmp(slot + nameLength, value, valueLength) == 0) {
+                    block.write(slot + (nameLength &+ valueLength), e.encodedLength)
+                    return
+                }
+            }
+            i &+= 1
+        }
+        let at = block.readerOffset &+ block.readableBytes
+        encoder.encode(name: name, nameLength: nameLength, value: valueLength > 0 ? value : emptyBlock,
+                       valueLength: valueLength, into: &block)
+        let encoded = block.readerOffset &+ block.readableBytes &- at
+        let key = nameLength &+ valueLength
+        guard key <= QPACKFieldCache.maxKey, key &+ encoded <= QPACKFieldCache.slotSize else { return }
+        let n = next
+        next = (n &+ 1) & (QPACKFieldCache.slots &- 1)
+        let slot = storage + (n &* QPACKFieldCache.slotSize)
+        memcpy(slot, name, nameLength)
+        if valueLength > 0 { memcpy(slot + nameLength, value, valueLength) }
+        memcpy(slot + key, block.pointer(at: at), encoded)
+        entries[n] = Entry(nameLength: nameLength, valueLength: valueLength, encodedLength: encoded)
+    }
+}
+
+/// QPACK encoding of `content-length: n`: static indexed `0xC4` for 0, or
+/// literal with static name index 4 (`0x54`) plus Huffman-when-shorter digits.
+func encodeQPACKContentLength(_ n: Int, into block: inout ByteBuffer) {
+    if n == 0 {
+        block.writeByte(0xC4) // static table index 4: ("content-length", "0")
+        return
+    }
+    block.reserve(32)
+    block.writeByte(0x54) // 0101_0100: literal with static name index 4 ("content-length")
+    var digits: (UInt64, UInt64, UInt64) = (0, 0, 0)
+    withUnsafeMutableBytes(of: &digits) { raw in
+        let d = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        let count = writeDecimal(n, d)
+        var bits = 0
+        for i in 0..<count { bits &+= d[i] < 0x33 ? 5 : 6 }
+        let coded = (bits &+ 7) >> 3
+        if coded >= count {
+            block.writeByte(UInt8(count))
+            block.write(UnsafePointer(d), count)
+            return
+        }
+        block.writeByte(0x80 | UInt8(coded))
+        var accumulator: UInt64 = 0
+        var held = 0
+        for i in 0..<count {
+            let digit = UInt64(d[i] &- 0x30)
+            let (code, length): (UInt64, Int) = digit < 3 ? (digit, 5) : (0x16 &+ digit, 6)
+            accumulator = (accumulator << UInt64(length)) | code
+            held &+= length
+            while held >= 8 {
+                held &-= 8
+                block.writeByte(UInt8(truncatingIfNeeded: accumulator >> UInt64(held)))
+            }
+        }
+        if held > 0 {
+            let pad = 8 &- held
+            block.writeByte(UInt8(truncatingIfNeeded: (accumulator << UInt64(pad)) | ((1 << UInt64(pad)) &- 1)))
+        }
+    }
 }

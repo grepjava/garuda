@@ -87,20 +87,20 @@ public struct ResponseBodyWriter: Sendable {
     /// `cancelled` once the request has ended, and past a Content-Length the
     /// handler declared, where the body is ended at the declared length.
     public func write(_ bytes: [UInt8]) async throws(HandlerWaitError) {
-        let queued = bytes.withUnsafeBufferPointer { channel.queue(UnsafeRawBufferPointer($0)) }
+        let queued = bytes.withUnsafeBufferPointer { channel.queue(UnsafeRawBufferPointer($0), deferIfPossible: true) }
         try await channel.settle(queued)
     }
 
     /// Sends `text` as UTF-8, waiting first if the client is behind.
     public func write(_ text: String) async throws(HandlerWaitError) {
         var text = text
-        let queued = text.withUTF8 { channel.queue(UnsafeRawBufferPointer($0)) }
+        let queued = text.withUTF8 { channel.queue(UnsafeRawBufferPointer($0), deferIfPossible: true) }
         try await channel.settle(queued)
     }
 
     /// Sends bytes lent for the call, copied before any wait.
     public func write(_ bytes: Span<UInt8>) async throws(HandlerWaitError) {
-        let queued = bytes.withUnsafeBufferPointer { channel.queue(UnsafeRawBufferPointer($0)) }
+        let queued = bytes.withUnsafeBufferPointer { channel.queue(UnsafeRawBufferPointer($0), deferIfPossible: true) }
         try await channel.settle(queued)
     }
 
@@ -254,8 +254,16 @@ func startStream(_ x: UnsafeMutablePointer<Exchange>) -> BodyChannel {
             framing = .chunked
         }
         writeHTTP1Head(x, parts, keepAlive: x.pointee.keepAlive, framing: framing)
-        channel = BodyChannel(http1: held, parts: parts, limits: limits, bodyless: bodyless,
-                              chunked: framing == .chunked, declared: bodyless ? -1 : declared, encoder: encoder)
+        if isKnownUniquelyReferenced(&parts.pointee.bodyChannel), let pooled = parts.pointee.bodyChannel {
+            pooled.reuseForHTTP1(held: held, parts: parts, limits: limits, bodyless: bodyless,
+                                 chunked: framing == .chunked, declared: bodyless ? -1 : declared, encoder: encoder)
+            channel = pooled
+        } else {
+            let fresh = BodyChannel(http1: held, parts: parts, limits: limits, bodyless: bodyless,
+                                    chunked: framing == .chunked, declared: bodyless ? -1 : declared, encoder: encoder)
+            parts.pointee.bodyChannel = fresh
+            channel = fresh
+        }
     case .http2(let stream):
         let s = stream.takeUnretainedValue()
         channel = BodyChannel(http2: s, bodyless: bodyless, declared: bodyless ? -1 : declared, encoder: encoder)
@@ -353,7 +361,7 @@ enum HeldWriter<S: AsyncWriter & ~Copyable>: HeldWriting {
 /// over HTTP/2.
 final class BodyChannel: @unchecked Sendable {
     enum State { case open, finished, failed }
-    enum Queued { case sent, dropped, refused }
+    enum Queued { case sent, deferred, deferredNeedAfterJob, dropped, refused }
 
     private let lock = Mutex<Void>(())
     // Under `lock` over HTTP/1, the connection's over HTTP/2.
@@ -363,14 +371,14 @@ final class BodyChannel: @unchecked Sendable {
 
     /// No body is sent -- HEAD, 204, 304, or a hook answered instead --
     /// and writes are accepted and dropped.
-    let bodyless: Bool
+    var bodyless: Bool
     /// The handler threw once the body had begun: it is cut off. The
     /// handler's task's own, set and read only there.
     var handlerFailed = false
 
     // HTTP/1, under `lock`.
-    private let held: HeldStream?
-    private let chunked: Bool
+    private var held: HeldStream?
+    private var chunked: Bool
     /// Framed, waiting for a writer to take it out.
     private var pending = ByteBuffer()
     /// The buffer the writer taking the queue out writes from.
@@ -386,13 +394,13 @@ final class BodyChannel: @unchecked Sendable {
     private var detached = false
     /// Writers waiting for the backlog to fall.
     private var waiters: [UnsafeContinuation<Bool, Never>] = []
-    private let timeout: Duration
-    private let high: Int
-    private let low: Int
+    private var timeout: Duration
+    private var high: Int
+    private var low: Int
 
     // Keep-alive comments, under the lock (EventStream.swift).
     /// The default quiet before one, and where its task runs.
-    let keepAliveDefault: Duration
+    var keepAliveDefault: Duration
     var runtime: Runtime?
     private var keepAliveTask: Task<Void, Never>?
     /// When bytes were last queued, in monotonic nanoseconds.
@@ -405,7 +413,7 @@ final class BodyChannel: @unchecked Sendable {
 
     /// --compress: the body is compressed as it is written, each write
     /// flushed through (Compression.swift). Under the state's lock.
-    private let encoder: ResponseEncoder?
+    private var encoder: ResponseEncoder?
     /// --cache-size: the copy being made, stored when the body ends whole.
     /// Under the state's lock.
     var capture: ResponseCapture?
@@ -463,6 +471,33 @@ final class BodyChannel: @unchecked Sendable {
         swap(&pending, &parts.pointee.output)
     }
 
+    func reuseForHTTP1(held: HeldStream, parts: UnsafeMutablePointer<ConnectionParts>, limits: StreamLimits,
+                       bodyless: Bool, chunked: Bool, declared: Int, encoder: ResponseEncoder? = nil) {
+        self.state = .open
+        self.remaining = declared
+        self.bodyless = bodyless
+        self.handlerFailed = false
+        self.held = held
+        self.chunked = chunked
+        self.pending.clear()
+        self.spare.clear()
+        self.flushing = false
+        self.inFlight = 0
+        self.flushSpawned = false
+        self.detached = false
+        self.waiters.removeAll(keepingCapacity: true)
+        self.timeout = limits.writeTimeout
+        self.high = limits.high
+        self.low = limits.low
+        self.keepAliveDefault = limits.eventKeepAlive
+        self.runtime = nil
+        self.keepAliveTask = nil
+        self.lastWrite = 0
+        self.encoder = encoder
+        self.capture = nil
+        swap(&pending, &parts.pointee.output)
+    }
+
     init(http2 s: H2Stream, bodyless: Bool, declared: Int, encoder: ResponseEncoder? = nil) {
         h2 = s
         h3 = nil
@@ -512,8 +547,10 @@ final class BodyChannel: @unchecked Sendable {
 
     // MARK: Writing
 
-    /// Frames `bytes` onto the queue.
-    func queue(_ bytes: UnsafeRawBufferPointer) -> Queued {
+    /// Frames `bytes` onto the queue. When `deferIfPossible` is true over
+    /// HTTP/1, checks the high-water mark and marks `flushSpawned` under the
+    /// same lock so `settle` avoids a second mutex round-trip per chunk.
+    func queue(_ bytes: UnsafeRawBufferPointer, deferIfPossible: Bool = false) -> Queued {
         locked {
             if bodyless { return state == .failed ? .refused : .dropped }
             guard state == .open, h2?.reset != true, h3?.reset != true else { return .refused }
@@ -523,8 +560,6 @@ final class BodyChannel: @unchecked Sendable {
             var take = bytes.count
             var overflow = false
             if remaining >= 0 {
-                // Past the declared length would be the next response on a
-                // keep-alive connection, however innocent the intent.
                 if take > remaining {
                     take = remaining
                     overflow = true
@@ -535,8 +570,6 @@ final class BodyChannel: @unchecked Sendable {
                 if keepAliveTask != nil { lastWrite = monotonicNanos() }
                 capture?.append(base, take)
                 if let encoder {
-                    // Flushed with each write, so what the handler sent is
-                    // what the client can read now.
                     if !encode(encoder, base, take, finishing: false) {
                         Log.error("compressing a streamed response failed; ending it")
                         state = .failed
@@ -562,6 +595,12 @@ final class BodyChannel: @unchecked Sendable {
                 endLocked()
                 return .refused
             }
+            if deferIfPossible, held != nil, runtime != nil,
+               state == .open, !detached, pending.readableBytes &+ inFlight <= high {
+                if flushing || flushSpawned { return .deferred }
+                flushSpawned = true
+                return .deferredNeedAfterJob
+            }
             return .sent
         }
     }
@@ -572,6 +611,13 @@ final class BodyChannel: @unchecked Sendable {
     func settle(_ queued: Queued, flushing force: Bool = false) async throws(HandlerWaitError) {
         switch queued {
         case .dropped: return
+        case .deferred:
+            if !force { return }
+        case .deferredNeedAfterJob:
+            if !force {
+                if let runtime, !Runtime.afterJob(self) { spawnFlush(runtime) }
+                return
+            }
         case .refused:
             // The bytes queued ahead of the refusal still go.
             if held != nil { _ = await drain() }
@@ -835,6 +881,9 @@ final class BodyChannel: @unchecked Sendable {
             if !waited { break }
         }
         wakeWaiters(drained: false)
+        encoder = nil
+        runtime = nil
+        if spare.allocatedCapacity > 128 * 1024 { spare.destroy() } else { spare.clear() }
         return keep
     }
 

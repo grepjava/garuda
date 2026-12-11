@@ -3,44 +3,81 @@
 //
 // The other half of JSONReading.swift. A type that conforms to
 // `JSONWritable` appends its own bytes rather than going through an encoder,
-// a container and a path for every member: encoding a small answer costs 2.5
-// microseconds through Codable and 1.7 this way, and neither number includes
-// the metadata Codable fetches to get there.
+// a container and a path for every member.
 //
-// `JSONOutput` is a buffer and nothing else. It keeps no state about what is
-// open, because generated code cannot get the order wrong: the macro writes
-// the braces, the commas and the keys. A conformance written by hand has to
-// be as careful.
+// `JSONOutput` writes directly into a `ByteBuffer` pointer: on the response
+// hot path it borrows `Exchange.responseBody` directly (zero extra allocation
+// and zero intermediate copy), and when constructed standalone it owns a
+// `ByteBuffer` whose storage is freed automatically on deinit.
 //===----------------------------------------------------------------------===//
 
+import VegaWire
 import GarudaWire
 
+/// Heap owner for a standalone `JSONOutput`'s `ByteBuffer`, freeing the buffer
+/// automatically when the `JSONOutput` goes out of scope.
+final class JSONBufferStorage {
+    let pointer: UnsafeMutablePointer<ByteBuffer>
+
+    init(capacity: Int) {
+        pointer = .allocate(capacity: 1)
+        var buf = ByteBuffer()
+        if capacity > 0 { buf.reserve(capacity) }
+        pointer.initialize(to: buf)
+    }
+
+    deinit {
+        pointer.pointee.destroy()
+        pointer.deinitialize(count: 1)
+        pointer.deallocate()
+    }
+}
 
 /// The bytes of a document being written.
 public struct JSONOutput {
-    /// What has been written so far.
-    public private(set) var bytes: [UInt8]
+    /// Keeps standalone storage alive; `nil` when borrowing an external `ByteBuffer`.
+    private var owned: JSONBufferStorage?
+    /// Target `ByteBuffer` written to with zero indirection branches.
+    @usableFromInline var bufferPtr: UnsafeMutablePointer<ByteBuffer>
     /// The first thing found that cannot be written, if anything was. The
     /// document is refused rather than sent, as through Codable.
     public private(set) var problem: JSONError?
     /// The member being written, to name in that problem. A macro writes a
     /// key before each member, so this is the member's name without anyone
     /// keeping a path.
-    private var lastKey: StaticString?
+    @usableFromInline var lastKey: StaticString?
+
+    /// What has been written so far.
+    public var bytes: [UInt8] {
+        let count = bufferPtr.pointee.readableBytes
+        guard count > 0 else { return [] }
+        return Array(UnsafeBufferPointer(start: bufferPtr.pointee.readPointer, count: count))
+    }
 
     /// Starts an empty document, with room for `capacity` bytes.
     public init(capacity: Int = 256) {
-        bytes = []
-        bytes.reserveCapacity(capacity)
+        let storage = JSONBufferStorage(capacity: capacity)
+        self.owned = storage
+        self.bufferPtr = storage.pointer
     }
 
-    /// Empties it, keeping the room it has already taken. A worker reuses
-    /// one buffer for every answer.
+    /// Writes directly into an existing caller-owned `ByteBuffer` without
+    /// allocating or copying.
+    @usableFromInline
+    init(borrowing buffer: UnsafeMutablePointer<ByteBuffer>) {
+        self.owned = nil
+        self.bufferPtr = buffer
+    }
+
+    /// Empties it, keeping the room it has already taken.
     public mutating func reset() {
-        bytes.removeAll(keepingCapacity: true)
+        bufferPtr.pointee.clear()
         problem = nil
         lastKey = nil
     }
+
+    @usableFromInline
+    var allocatedCapacity: Int { bufferPtr.pointee.allocatedCapacity }
 
     /// Records something that cannot be written. The first one is kept: it
     /// is the one that explains the rest.
@@ -51,63 +88,114 @@ public struct JSONOutput {
     // MARK: - Shape
 
     /// `{`
-    public mutating func beginObject() { bytes.append(0x7B) }
+    @inlinable
+    public mutating func beginObject() {
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x7B)
+    }
+
     /// `}`
-    public mutating func endObject() { bytes.append(0x7D) }
+    @inlinable
+    public mutating func endObject() {
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x7D)
+    }
+
     /// `[`
-    public mutating func beginArray() { bytes.append(0x5B) }
+    @inlinable
+    public mutating func beginArray() {
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x5B)
+    }
+
     /// `]`
-    public mutating func endArray() { bytes.append(0x5D) }
+    @inlinable
+    public mutating func endArray() {
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x5D)
+    }
+
     /// `,`
-    public mutating func comma() { bytes.append(0x2C) }
+    @inlinable
+    public mutating func comma() {
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x2C)
+    }
+
     /// `:`, for a key that was written as a string rather than a literal.
-    public mutating func colon() { bytes.append(0x3A) }
+    @inlinable
+    public mutating func colon() {
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x3A)
+    }
 
     /// The comma before the next element of an array, where one is due.
     /// Called before each element, including the first.
+    @inlinable
     public mutating func element() { separate() }
+
+    @inline(__always)
+    @usableFromInline
+    var needsComma: Bool {
+        let count = bufferPtr.pointee.readableBytes
+        guard count > 0 else { return false }
+        let last = bufferPtr.pointee.readPointer[count &- 1]
+        return last != 0x7B && last != 0x5B
+    }
 
     /// A comma, unless what was written last was an opening brace or
     /// bracket, or nothing at all.
-    private mutating func separate() {
-        guard let last = bytes.last, last != 0x7B, last != 0x5B else { return }
-        bytes.append(0x2C)
+    @inline(__always)
+    @usableFromInline
+    mutating func separate() {
+        guard needsComma else { return }
+        bufferPtr.pointee.reserve(1)
+        bufferPtr.pointee.writeByte(0x2C)
     }
 
     /// A member's name and the colon after it, with the comma before it
-    /// where one is due. What is due is known from the last byte written --
-    /// an object or array that has just opened needs none -- so generated
-    /// code never has to count members, which is what makes a member that is
-    /// left out when it is nil safe to leave out.
-    ///
-    /// The name is written as it is: a key needing an escape is the caller's
-    /// to escape, and `@JSON` refuses a member whose name would.
+    /// where one is due.
+    @inlinable
     public mutating func key(_ name: StaticString) {
         lastKey = name
-        separate()
-        bytes.append(0x22)
-        bytes.append(contentsOf: UnsafeBufferPointer(start: name.utf8Start,
-                                                     count: name.utf8CodeUnitCount))
-        bytes.append(0x22)
-        bytes.append(0x3A)
+        let n = name.utf8CodeUnitCount
+        let needComma = needsComma
+        let total = n &+ (needComma ? 4 : 3)
+        bufferPtr.pointee.reserve(total)
+        var p = bufferPtr.pointee.writePointer
+        if needComma {
+            p.pointee = 0x2C
+            p += 1
+        }
+        p.pointee = 0x22
+        p += 1
+        if n > 0 {
+            p.initialize(from: name.utf8Start, count: n)
+            p += n
+        }
+        p[0] = 0x22
+        p[1] = 0x3A
+        bufferPtr.pointee.advanceWriter(total)
     }
 
     // MARK: - Values
 
     /// `null`
+    @inlinable
     public mutating func writeNull() {
         append("null")
     }
 
     /// `true` or `false`
+    @inlinable
     public mutating func write(_ value: Bool) {
         append(value ? "true" : "false")
     }
 
     /// The bytes of a literal, which the compiler has already laid out.
+    @inlinable
     public mutating func append(_ word: StaticString) {
-        bytes.append(contentsOf: UnsafeBufferPointer(start: word.utf8Start,
-                                                     count: word.utf8CodeUnitCount))
+        bufferPtr.pointee.write(word.utf8Start, word.utf8CodeUnitCount)
     }
 
     /// A whole number, written straight into the buffer rather than through
@@ -125,23 +213,26 @@ public struct JSONOutput {
     @usableFromInline
     mutating func writeInteger(_ magnitude: UInt64, negative: Bool) {
         if magnitude == 0 {
-            bytes.append(0x30)
+            bufferPtr.pointee.reserve(1)
+            bufferPtr.pointee.writeByte(0x30)
             return
         }
-        if negative { bytes.append(0x2D) }
-        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 24) { digits in
-            var written = 0
+        var buf: (UInt64, UInt64, UInt64) = (0, 0, 0)
+        withUnsafeMutableBytes(of: &buf) { raw in
+            let d = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var pos = 24
             var rest = magnitude
             while rest > 0 {
-                digits[written] = 0x30 + UInt8(truncatingIfNeeded: rest % 10)
+                pos &-= 1
+                d[pos] = 0x30 &+ UInt8(truncatingIfNeeded: rest % 10)
                 rest /= 10
-                written += 1
             }
-            var i = written - 1
-            while i >= 0 {
-                bytes.append(digits[i])
-                i -= 1
+            if negative {
+                pos &-= 1
+                d[pos] = 0x2D
             }
+            let count = 24 &- pos
+            bufferPtr.pointee.write(d + pos, count)
         }
     }
 
@@ -149,25 +240,29 @@ public struct JSONOutput {
     @usableFromInline
     mutating func writeWide<T: FixedWidthInteger>(_ value: T) {
         if value == 0 {
-            bytes.append(0x30)
+            bufferPtr.pointee.reserve(1)
+            bufferPtr.pointee.writeByte(0x30)
             return
         }
-        if value < 0 { bytes.append(0x2D) }
-        // On the stack: a number is written for nearly every answer, and an
-        // array here was an allocation for each one.
+        bufferPtr.pointee.reserve(49)
+        if value < 0 { bufferPtr.pointee.writeByte(0x2D) }
         withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 48) { digits in
             var written = 0
             var magnitude = value.magnitude
             while magnitude > 0 {
-                digits[written] = 0x30 + UInt8(truncatingIfNeeded: magnitude % 10)
+                digits[written] = 0x30 &+ UInt8(truncatingIfNeeded: magnitude % 10)
                 magnitude /= 10
-                written += 1
+                written &+= 1
             }
-            var i = written - 1
+            let p = bufferPtr.pointee.writePointer
+            var i = written &- 1
+            var out = 0
             while i >= 0 {
-                bytes.append(digits[i])
-                i -= 1
+                p[out] = digits[i]
+                i &-= 1
+                out &+= 1
             }
+            bufferPtr.pointee.advanceWriter(written)
         }
     }
 
@@ -182,14 +277,9 @@ public struct JSONOutput {
             writeNull()
             return
         }
-        // The standard library's own description is the shortest form that
-        // reads back as the same value, and for a finite Double it is always
-        // valid JSON. It is also what the Codable path writes, and a type
-        // that gains its own writer must not change what it sends.
         var text = String(value)
         text.withUTF8 { utf8 in
-            bytes.append(contentsOf: UnsafeBufferPointer(start: utf8.baseAddress!,
-                                                         count: utf8.count))
+            bufferPtr.pointee.write(utf8.baseAddress!, utf8.count)
         }
     }
 
@@ -200,34 +290,49 @@ public struct JSONOutput {
 
     /// A string, quoted, with whatever needs escaping escaped.
     public mutating func write(_ value: String) {
-        bytes.append(0x22)
         var text = value
         text.withUTF8 { utf8 in
-            var start = 0
+            let count = utf8.count
             var i = 0
-            while i < utf8.count {
+            while i < count {
                 let byte = utf8[i]
-                // Everything below a space, and the two characters JSON
-                // gives a meaning to, must be escaped; the rest is copied in
-                // runs, so a string with nothing to escape is one append.
                 if byte >= 0x20 && byte != 0x22 && byte != 0x5C {
-                    i += 1
+                    i &+= 1
+                    continue
+                }
+                break
+            }
+            if i == count {
+                bufferPtr.pointee.reserve(count &+ 2)
+                let p = bufferPtr.pointee.writePointer
+                p[0] = 0x22
+                if count > 0 { (p + 1).initialize(from: utf8.baseAddress!, count: count) }
+                p[count &+ 1] = 0x22
+                bufferPtr.pointee.advanceWriter(count &+ 2)
+                return
+            }
+            bufferPtr.pointee.reserve(count &+ 8)
+            bufferPtr.pointee.writeByte(0x22)
+            var start = 0
+            while i < count {
+                let byte = utf8[i]
+                if byte >= 0x20 && byte != 0x22 && byte != 0x5C {
+                    i &+= 1
                     continue
                 }
                 if i > start {
-                    bytes.append(contentsOf: UnsafeBufferPointer(start: utf8.baseAddress! + start,
-                                                                 count: i - start))
+                    bufferPtr.pointee.write(utf8.baseAddress! + start, i &- start)
                 }
                 appendEscape(byte)
-                i += 1
+                i &+= 1
                 start = i
             }
             if i > start {
-                bytes.append(contentsOf: UnsafeBufferPointer(start: utf8.baseAddress! + start,
-                                                             count: i - start))
+                bufferPtr.pointee.write(utf8.baseAddress! + start, i &- start)
             }
+            bufferPtr.pointee.reserve(1)
+            bufferPtr.pointee.writeByte(0x22)
         }
-        bytes.append(0x22)
     }
 
     private mutating func appendEscape(_ byte: UInt8) {
@@ -241,12 +346,17 @@ public struct JSONOutput {
         case 0x09: append(#"\t"#)
         default:
             let hex: StaticString = "0123456789abcdef"
-            append(#"\u00"#)
-            bytes.append(hex.utf8Start[Int(byte >> 4)])
-            bytes.append(hex.utf8Start[Int(byte & 0x0F)])
+            bufferPtr.pointee.reserve(6)
+            let p = bufferPtr.pointee.writePointer
+            p[0] = 0x5C
+            p[1] = 0x75
+            p[2] = 0x30
+            p[3] = 0x30
+            p[4] = hex.utf8Start[Int(byte >> 4)]
+            p[5] = hex.utf8Start[Int(byte & 0x0F)]
+            bufferPtr.pointee.advanceWriter(6)
         }
     }
-
 }
 
 // MARK: - What can be written
@@ -255,17 +365,13 @@ public struct JSONOutput {
 ///
 /// `@JSON` writes the conformance; writing one by hand is the same work, with
 /// a `JSONOutput`.
-public protocol JSONWritable {
+public protocol JSONWritable: SendableMetatype {
     /// Appends this value's JSON to `output`.
     func write(json output: inout JSONOutput)
 }
 
 extension JSONOutput {
     /// Writes a value that writes itself.
-    ///
-    /// Generated code spells every member the same way -- `output.write(x)` --
-    /// and this is what catches the ones that are neither a number, a string
-    /// nor a boolean: another type with `@JSON` on it.
     @inlinable
     public mutating func write(_ value: some JSONWritable) {
         value.write(json: &self)

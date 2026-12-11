@@ -253,7 +253,8 @@ extension Application {
             do {
                 certificates = try CertificateStore(files: config.tlsCertificates,
                                                     protocols: Application.alpn(for: config),
-                                                    ticketKey: listening.ticketKey, ciphers: config.tlsCiphers)
+                                                    ticketKey: listening.ticketKey, ciphers: config.tlsCiphers,
+                                                    reloadable: config.tlsReloadInterval != nil)
             } catch {
                 Log.error("TLS: \(error)")
                 exit(2)

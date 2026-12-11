@@ -15,7 +15,8 @@
 // closures, a heap allocation each; this takes the stream itself.
 //
 // A shard has one for its HTTP/2 connections and one for its HTTP/3
-// endpoints (HTTP3.swift).
+// endpoints (HTTP3.swift). Internals are partitioned per runtime worker to
+// eliminate cross-core mutex contention while still enforcing `maxTasks`.
 //===----------------------------------------------------------------------===//
 
 import Synchronization
@@ -79,10 +80,13 @@ enum PooledStream {
 
 /// The tasks a shard's HTTP/2 or HTTP/3 streams run in.
 final class StreamPool: @unchecked Sendable {
-    private struct State: ~Copyable {
-        var pending = H2Ring<PooledStream>(capacity: 64)
-        var idle = H2Ring<UnsafeContinuation<PooledStream, Never>>(capacity: 64)
-        var live = 0
+    private final class Shard: @unchecked Sendable {
+        struct State: ~Copyable {
+            var pending = H2Ring<PooledStream>(capacity: 64)
+            var idle = H2Ring<UnsafeContinuation<PooledStream, Never>>(capacity: 64)
+            var localLive = 0
+        }
+        let state = Mutex(State())
     }
 
     private let runtime: Runtime
@@ -90,11 +94,14 @@ final class StreamPool: @unchecked Sendable {
     /// past this many queue, so the bound is generous: tasks are only made
     /// when a stream finds none idle.
     private let maxTasks: Int
-    private let state = Mutex(State())
+    private let live = Atomic<Int>(0)
+    private let shards: [Shard]
 
     init(runtime: Runtime, maxTasks: Int) {
         self.runtime = runtime
         self.maxTasks = max(1, maxTasks)
+        let count = max(1, min(runtime.workerCount, self.maxTasks))
+        self.shards = (0..<count).map { _ in Shard() }
     }
 
     /// Answers `s` in a pooled task: `H2Connection.answer`. The stream is
@@ -110,31 +117,86 @@ final class StreamPool: @unchecked Sendable {
         run(.h3(Unmanaged.passUnretained(s)))
     }
 
-    private func run(_ stream: PooledStream) {
-        let (idle, grow) = state.withLock { state -> (UnsafeContinuation<PooledStream, Never>?, Bool) in
-            if let c = state.idle.pop() { return (c, false) }
-            state.pending.push(stream)
-            // Nobody idle: every task is answering or waiting in a handler.
-            if state.live < maxTasks {
-                state.live &+= 1
-                return (nil, true)
-            }
-            return (nil, false)
+    @inline(__always)
+    private func tryClaimTask() -> Bool {
+        var cur = live.load(ordering: .relaxed)
+        while cur < maxTasks {
+            let (ok, actual) = live.compareExchange(expected: cur, desired: cur &+ 1,
+                                                    ordering: .acquiringAndReleasing)
+            if ok { return true }
+            cur = actual
         }
-        if let idle {
-            idle.resume(returning: stream)
-        } else if grow {
-            runtime.spawn { await self.loop() }
+        return false
+    }
+
+    private func run(_ stream: PooledStream) {
+        let count = shards.count
+        let start = count > 1 ? ((Runtime.currentWorker ?? 0) % count) : 0
+        let home = shards[start]
+        enum Action {
+            case resume(UnsafeContinuation<PooledStream, Never>)
+            case spawn(Shard)
+            case queued
+            case fallback
+        }
+        while true {
+            let action = home.state.withLock { state -> Action in
+                if let c = state.idle.pop() { return .resume(c) }
+                // Nobody idle: every task is answering or waiting in a handler.
+                if tryClaimTask() {
+                    state.localLive &+= 1
+                    state.pending.push(stream)
+                    return .spawn(home)
+                }
+                if state.localLive > 0 {
+                    state.pending.push(stream)
+                    return .queued
+                }
+                return .fallback
+            }
+            switch action {
+            case .resume(let c):
+                c.resume(returning: stream)
+                return
+            case .spawn(let shard):
+                runtime.spawn { await self.loop(shard) }
+                return
+            case .queued:
+                return
+            case .fallback:
+                var placed = false
+                for offset in 1..<count {
+                    let other = shards[(start &+ offset) % count]
+                    let sub = other.state.withLock { state -> Action in
+                        if let c = state.idle.pop() { return .resume(c) }
+                        if state.localLive > 0 {
+                            state.pending.push(stream)
+                            return .queued
+                        }
+                        return .fallback
+                    }
+                    switch sub {
+                    case .resume(let c):
+                        c.resume(returning: stream)
+                        return
+                    case .queued:
+                        placed = true
+                    case .spawn, .fallback:
+                        break
+                    }
+                    if placed { return }
+                }
+            }
         }
     }
 
-    private func loop() async {
+    private func loop(_ shard: Shard) async {
         while true {
             // Queued streams first, without suspending.
-            while let stream = state.withLock({ $0.pending.pop() }) {
-                if await answer(stream) { return }
+            while let stream = shard.state.withLock({ $0.pending.pop() }) {
+                if await answer(stream, on: shard) { return }
             }
-            if await answer(await next()) { return }
+            if await answer(await next(on: shard), on: shard) { return }
         }
     }
 
@@ -142,9 +204,9 @@ final class StreamPool: @unchecked Sendable {
     /// continuation stored under a lock and inlined into a loop that awaits
     /// is a pattern Swift 6.3's optimiser has miscompiled.
     @inline(never)
-    private func next() async -> PooledStream {
+    private func next(on shard: Shard) async -> PooledStream {
         await withUnsafeContinuation { (c: UnsafeContinuation<PooledStream, Never>) in
-            let ready = state.withLock { state -> PooledStream? in
+            let ready = shard.state.withLock { state -> PooledStream? in
                 if let stream = state.pending.pop() { return stream }
                 state.idle.push(c)
                 return nil
@@ -156,7 +218,7 @@ final class StreamPool: @unchecked Sendable {
     /// Answers one stream. True when this task was cancelled meanwhile, by a
     /// reset, and has ended: no later stream may see a cancelled task.
     @inline(__always)
-    private func answer(_ stream: PooledStream) async -> Bool {
+    private func answer(_ stream: PooledStream, on shard: Shard) async -> Bool {
         switch stream {
         case .h2(let s):
             let s = s.takeUnretainedValue()
@@ -166,16 +228,17 @@ final class StreamPool: @unchecked Sendable {
             await s.endpoint.answer(s)
         }
         guard Task.isCancelled else { return false }
-        // Whatever is queued still needs a task.
-        let replace = state.withLock { state -> Bool in
-            state.live &-= 1
-            if state.pending.count > 0 && state.live < maxTasks {
-                state.live &+= 1
+        // Whatever is queued still needs a task; keep our slot directly when
+        // work is pending so we never drop below 1 task while pending > 0.
+        let replace = shard.state.withLock { state -> Bool in
+            if state.pending.count > 0 {
                 return true
             }
+            state.localLive &-= 1
+            _ = live.subtract(1, ordering: .acquiringAndReleasing)
             return false
         }
-        if replace { runtime.spawn { await self.loop() } }
+        if replace { runtime.spawn { await self.loop(shard) } }
         return true
     }
 }

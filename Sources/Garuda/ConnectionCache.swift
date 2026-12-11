@@ -40,6 +40,13 @@ struct ConnectionParts: ~Copyable {
     /// microseconds, or 0 when no read has begun one since the last was
     /// served: a pipelined request was waiting before it was looked at.
     var arrived: UInt64 = 0
+    /// Reusable raw storage holding the connection's stream for `HeldStream`,
+    /// avoiding a heap allocation per connection in `serveHTTP1`.
+    var streamSlot: UnsafeMutableRawPointer? = nil
+    var streamSlotSize: Int = 0
+    var streamSlotAlign: Int = 0
+    /// Reusable HTTP/1 `BodyChannel`, avoiding per-request heap allocation on `/stream`.
+    var bodyChannel: BodyChannel? = nil
 
     init(limits: ConnectionLimits, peer: SocketPeer) {
         input = IOBuffer(capacity: limits.readBufferSize)
@@ -51,12 +58,27 @@ struct ConnectionParts: ~Copyable {
         arrival.initialize(to: ReadArrival())
     }
 
+    mutating func borrowStreamSlot<S: ~Copyable>(for _: S.Type) -> UnsafeMutablePointer<S> {
+        let size = max(MemoryLayout<S>.stride, 64)
+        let align = max(MemoryLayout<S>.alignment, 16)
+        if let existing = streamSlot, streamSlotSize >= size, streamSlotAlign >= align {
+            return existing.assumingMemoryBound(to: S.self)
+        }
+        if let existing = streamSlot { existing.deallocate() }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: align)
+        streamSlot = raw
+        streamSlotSize = size
+        streamSlotAlign = align
+        return raw.assumingMemoryBound(to: S.self)
+    }
+
     deinit {
         var output = output
         output.destroy()
         exchange.deinitialize(count: 1)
         exchange.deallocate()
         arrival.deallocate()
+        if let streamSlot { streamSlot.deallocate() }
     }
 }
 
@@ -209,26 +231,40 @@ final class ConnectionCache: @unchecked Sendable {
 /// The delay is a deadline of its own: one the caller's scope holds (a
 /// trigger) waits for the delay to end before it is seen.
 func readHoldingNothing<R: AsyncReader & ~Copyable>(
-    _ reader: borrowing R, into input: inout IOBuffer, capacity: Int, after delay: Duration?
+    _ reader: borrowing R, into input: inout IOBuffer, capacity: Int, after delay: Duration?,
+    timeout: Duration? = nil
 ) async throws(IOError) -> Int {
     guard input.count == 0, let delay else {
         if input.capacity == 0 { input.reserveCapacity(capacity) }
+        if let timeout {
+            return try await Runtime.withIOTimeout(for: timeout) { () async throws(IOError) -> Int in
+                try await reader.read(into: &input)
+            }
+        }
         return try await reader.read(into: &input)
     }
-    if delay > .zero {
+    let held = timeout.map { min(delay, $0) } ?? delay
+    if held > .zero {
         if input.capacity == 0 { input.reserveCapacity(capacity) }
         do throws(IOError) {
-            return try await Runtime.withIOTimeout(for: delay) { () async throws(IOError) -> Int in
+            return try await Runtime.withIOTimeout(for: held) { () async throws(IOError) -> Int in
                 try await reader.read(into: &input)
             }
         } catch {
-            if error != .timedOut { throw error }
+            if error != .timedOut || (timeout != nil && held == timeout) { throw error }
         }
     }
     input.releaseStorage()
     let bytes: ReceivedBytes
     do throws(IOError) {
-        bytes = try await reader.receive()
+        if let timeout {
+            let remaining = timeout - held
+            bytes = try await Runtime.withIOTimeout(for: remaining) { () async throws(IOError) -> ReceivedBytes in
+                try await reader.receive()
+            }
+        } else {
+            bytes = try await reader.receive()
+        }
     } catch {
         input.reserveCapacity(capacity)
         throw error

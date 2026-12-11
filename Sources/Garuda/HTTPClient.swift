@@ -476,7 +476,8 @@ extension HTTPClient {
         if n == 0 { throw .closed }
     }
 
-    /// The rest of the response, read whole and held to `maxBodyBytes`.
+    /// The rest of the response, read whole directly into `bytes` without
+    /// allocating an intermediate `[UInt8]` per chunk.
     private func readWhole(_ head: ClientHead, _ body: H1Body) async throws(ClientError) -> ClientResponse {
         if case .length(let wanted) = body.framing, wanted > maxBodyBytes {
             body.close()
@@ -484,13 +485,7 @@ extension HTTPClient {
         }
         var bytes: [UInt8] = []
         if case .length(let wanted) = body.framing { bytes.reserveCapacity(wanted) }
-        while let piece = try await body.next(self) {
-            if bytes.count + piece.count > maxBodyBytes {
-                body.close()
-                throw .bodyTooLarge
-            }
-            bytes.append(contentsOf: piece)
-        }
+        try await body.readAll(into: &bytes, maxBytes: maxBodyBytes, client: self)
         return ClientResponse(status: head.status, reason: head.reason, headers: head.headers,
                               body: bytes, reusedConnection: body.reused)
     }
@@ -579,6 +574,85 @@ final class H1Body: @unchecked Sendable {
         self.framing = framing
         self.keepAlive = keepAlive
         if case .length(let wanted) = framing { remaining = wanted }
+    }
+
+    /// Appends the entire remaining body directly into `out` without
+    /// intermediate per-chunk `[UInt8]` allocations.
+    func readAll(into out: inout [UInt8], maxBytes: Int, client: HTTPClient) async throws(ClientError) {
+        do throws(ClientError) {
+            guard let connection else { return }
+            while !finished {
+                switch framing {
+                case .none:
+                    finished = true
+                case .length:
+                    if remaining == 0 {
+                        finished = true
+                        continue
+                    }
+                    if connection.input.count == 0 { try await client.readMore(connection) }
+                    let take = min(remaining, connection.input.count)
+                    if out.count &+ take > maxBytes { throw .bodyTooLarge }
+                    connection.input.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            out.append(contentsOf: UnsafeBufferPointer(start: base, count: take))
+                        }
+                    }
+                    connection.input.consume(take)
+                    remaining &-= take
+                    if remaining == 0 {
+                        finished = true
+                        settle()
+                    }
+                case .chunked:
+                    if connection.input.count == 0 { try await client.readMore(connection) }
+                    var consumed = 0
+                    var tooLarge = false
+                    let outcome = connection.input.withUnsafeBytes { raw in
+                        decoder.decode(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count,
+                                       consumed: &consumed) { p, n in
+                            if out.count &+ n > maxBytes {
+                                tooLarge = true
+                                return
+                            }
+                            out.append(contentsOf: UnsafeBufferPointer(start: p, count: n))
+                        }
+                    }
+                    connection.input.consume(consumed)
+                    if tooLarge { throw .bodyTooLarge }
+                    switch outcome {
+                    case .needMore:
+                        if consumed == 0 { try await client.readMore(connection) }
+                    case .finished:
+                        finished = true
+                        settle()
+                    case .failure(let error):
+                        throw .malformedResponse(error)
+                    }
+                case .untilClose:
+                    keepAlive = false
+                    if connection.input.count > 0 {
+                        let take = connection.input.count
+                        if out.count &+ take > maxBytes { throw .bodyTooLarge }
+                        connection.input.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                out.append(contentsOf: UnsafeBufferPointer(start: base, count: take))
+                            }
+                        }
+                        connection.input.consume(take)
+                    }
+                    do {
+                        try await client.readMore(connection)
+                    } catch .closed {
+                        finished = true
+                    }
+                }
+            }
+            settle()
+        } catch {
+            close()
+            throw error
+        }
     }
 
     /// The next piece of the body, never empty, or nil once it has ended.
