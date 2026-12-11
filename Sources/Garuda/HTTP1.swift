@@ -779,7 +779,7 @@ func writeHTTP1Head(_ x: UnsafeMutablePointer<Exchange>, _ parts: UnsafeMutableP
         parts.pointee.output.write(x.pointee.requestID.readableSpan)
         parts.pointee.output.writeCRLF()
     }
-    let hasManaged = !kinds.intersection([.contentLength, .transferEncoding, .connection]).isEmpty
+    let hasManaged = kinds.contains(.contentLength) || kinds.contains(.transferEncoding) || kinds.contains(.connection)
     x.pointee.forEachResponseHeader { name, value in
         if hasManaged {
             let kind = HTTPResponseWriter.classify(name)

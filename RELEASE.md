@@ -75,6 +75,44 @@ nothing relevant.
 
 ---
 
+## 2.2.1 — 2026-12-12
+
+Needs Vega 1.1.1 (`from: "1.1.1"`) and vega-db 0.3.1 (`.upToNextMinor(from: "0.3.1")`).
+
+- **Typed routes and extractors.** Fixed-arity route overloads (0 to 3
+  extractors) stay `nonisolated(nonsending)` to avoid the `@concurrent`
+  executor hop, and pre-resolve synchronous extractors (`PreparedRequestExtractor`)
+  and response writers (`PreparedResponseConvertible`) once at route
+  registration time. Path integer parsing avoids `String` allocation on
+  unescaped values, and `State` uses typed slot boxes with no existential
+  dynamic cast.
+- **JSON encoding and decoding.** `JSONReadable` types validate and decode in a
+  single strict pass straight from request bytes; `JSONOutput` writes directly
+  into the borrowed response `ByteBuffer` without an intermediate copy, and
+  pre-resolved readers/writers skip `TypeTable` lookups on every request.
+- **Wire parsing and HTTP/1.1.** Single-pass request-target scanning, direct
+  byte comparison for common HTTP methods, and a process-wide 4-slot lock-free
+  `Date` header ring buffer. HTTP/1.1 uses Vega 1.1.1's two-buffer vectored
+  `write(_:_:)` for head and body, compacts decoded chunked input in place via
+  `IOBuffer.removeSubrange(from:count:)`, and reuses pooled per-connection
+  stream and `BodyChannel` storage.
+- **HTTP/2 and HTTP/3.** HTTP/2 uses concrete fast-path sinks to avoid
+  existential async hops, batches consecutive inline responses into one write,
+  and partitions the shared HTTP/2 and HTTP/3 stream task pool per runtime
+  worker. HTTP/3 adds dirty flush/reap lists, an intrusive timer min-heap,
+  `sendmmsg`/GSO datagram batching, lock-free inline response delivery on the
+  endpoint task, and a per-stream QPACK field cache.
+- **Heavy lane, TLS, client pooling, and `@PostgresRow`.** Heavy-lane sampling
+  pads per-route counters to cache lines and uses a cheap per-exchange tick;
+  single-certificate TLS skips lock and SNI callback overhead; `HTTPClient`
+  shards idle connection pools with O(1) LIFO/FIFO queues and reads whole
+  bodies without per-chunk `[UInt8]` allocations; `@PostgresRow` passes
+  positional column hints for O(1) access when columns match struct order.
+- **CI.** Pins `aioquic` 1.3.0 in CI and documentation (`1.7.0` breaks the
+  WebTransport client and HTTP/3 cancellation test).
+
+---
+
 ## 2.2.0 — 2026-10-21
 
 Needs Vega 1.1: Garuda depends on it `from: "1.1.0"`.

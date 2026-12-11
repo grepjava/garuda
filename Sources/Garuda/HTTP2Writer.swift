@@ -496,7 +496,7 @@ extension H2Connection {
             encode(encoder, "x-request-id", x.pointee.requestID.readPointer, x.pointee.requestID.readableBytes,
                    into: &block)
         }
-        let hasManaged = !kinds.intersection([.contentLength, .transferEncoding, .connection]).isEmpty
+        let hasManaged = kinds.contains(.contentLength) || kinds.contains(.transferEncoding) || kinds.contains(.connection)
         x.pointee.forEachResponseHeader { name, value in
             if hasManaged {
                 let kind = HTTPResponseWriter.classify(name)
