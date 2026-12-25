@@ -32,7 +32,7 @@ than one.
 
 ```bash
 swift build -c release
-swift test                             # 1117 unit tests on Linux; GARUDA_REDIS and GARUDA_POSTGRES run the database ones
+swift test                             # 1119 unit tests on Linux; GARUDA_REDIS and GARUDA_POSTGRES run the database ones
 (cd Examples && swift test)            # 41, the example applications
 bash scripts/compile-fail-test.sh      # 20, handler code that must not compile
 bash scripts/integration-test.sh       # 36
@@ -77,7 +77,11 @@ nothing relevant.
 
 ## 2.2.3 — unreleased
 
-Nothing yet.
+- **Multipart parts are framed as RFC 2046 has them.** Spaces and tabs after
+  any boundary are padding, not only after the closing one: a padded boundary
+  between two parts was taken as content of the first, and the second was lost
+  into it. A part whose headers do not end before the next boundary is a 400;
+  its headers used to run on into the next part's, and the two became one.
 
 ## 2.2.2 — 2026-12-25
 

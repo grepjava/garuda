@@ -210,29 +210,30 @@ enum MultipartParser {
         var delimiter: [UInt8] = [0x2D, 0x2D]
         delimiter.append(contentsOf: boundary)
 
-        guard var at = findDelimiter(base, count, delimiter, from: 0) else {
+        guard var current = findDelimiter(base, count, delimiter, from: 0) else {
             throw MultipartError.malformed("no boundary in the body")
         }
         var parts: [MultipartPart] = []
-        while true {
-            at += delimiter.count
-            // "--" after the delimiter closes the body.
-            if at + 1 < count && base[at] == 0x2D && base[at + 1] == 0x2D { return parts }
-            // The delimiter is followed by CRLF, and by nothing else.
-            guard at + 1 < count, base[at] == cCR, base[at + 1] == cLF else {
-                throw MultipartError.malformed("a boundary is not followed by a line ending")
+        while !current.closes {
+            let at = current.end
+            // The part ends at the next delimiter, and its headers end inside
+            // it: a blank line past that delimiter is another part's.
+            let next = findDelimiter(base, count, delimiter, from: at)
+            let partEnd = next?.start ?? count
+            // A blank line straight away is a part with no headers.
+            if at + 1 < partEnd && base[at] == cCR && base[at + 1] == cLF {
+                throw MultipartError.malformed("a part has no name")
             }
-            at += 2
-            guard let headersEnd = findHeadersEnd(base, count, from: at) else {
+            guard let headersEnd = findHeadersEnd(base, partEnd, from: at) else {
                 throw MultipartError.malformed("a part has no end to its headers")
             }
             let header = try headers(base, from: at, to: headersEnd)
             let bodyStart = headersEnd + 4
-            guard let next = findDelimiter(base, count, delimiter, from: bodyStart) else {
+            guard let next else {
                 throw MultipartError.malformed("a part has no closing boundary")
             }
             // The CRLF before the delimiter belongs to the framing, not the part.
-            var bodyEnd = next
+            var bodyEnd = next.start
             if bodyEnd >= bodyStart + 2 && base[bodyEnd - 2] == cCR && base[bodyEnd - 1] == cLF {
                 bodyEnd -= 2
             }
@@ -246,8 +247,9 @@ enum MultipartParser {
                 name: name, filename: header.filename, contentType: header.contentType,
                 bytes: Array(UnsafeBufferPointer(start: base + bodyStart,
                                                  count: bodyEnd - bodyStart))))
-            at = next
+            current = next
         }
+        return parts
     }
 
     /// Where the blank line ending a part's headers begins, or nil.
@@ -298,41 +300,53 @@ enum MultipartParser {
         return header
     }
 
-    /// Where a boundary delimiter that frames a line next appears at or after
-    /// `from`. RFC 2046 gives the delimiter a line of its own: one that does
-    /// not begin the body follows a CRLF, and every one is followed either by
-    /// a line ending or by the `--` that closes the body, which itself ends
-    /// the line or the body (see `closesBody`). The same bytes
-    /// mid-line inside a part's content meet neither test, and are content: a
-    /// file that happens to hold `--boundary--` within a line is stored whole
-    /// rather than cut there. Content carrying the framing as well is the same
-    /// bytes in the same place as a real delimiter, so it does end the part:
-    /// framing alone cannot tell the two apart, which is why RFC 2046 puts
-    /// choosing a boundary absent from the content on the sender.
+    /// A boundary delimiter's line in the body.
+    private struct Delimiter {
+        /// Where its `--` begins.
+        var start: Int
+        /// Past its line ending, or the end of the body when it has none.
+        var end: Int
+        /// Whether it is the one that closes the body.
+        var closes: Bool
+    }
+
+    /// The boundary delimiter that frames a line next at or after `from`. RFC
+    /// 2046 gives the delimiter a line of its own: one that does not begin the
+    /// body follows a CRLF, and every one, with the `--` that closes the body
+    /// or without it, ends its line (see `endOfLine`); the closing one may end
+    /// the body instead. The same bytes mid-line inside a part's content meet
+    /// neither test, and are content: a file that happens to hold
+    /// `--boundary--` within a line is stored whole rather than cut there.
+    /// Content carrying the framing as well is the same bytes in the same place
+    /// as a real delimiter, so it does end the part: framing alone cannot tell
+    /// the two apart, which is why RFC 2046 puts choosing a boundary absent
+    /// from the content on the sender.
     private static func findDelimiter(_ base: UnsafePointer<UInt8>, _ count: Int,
-                                      _ delimiter: [UInt8], from: Int) -> Int? {
+                                      _ delimiter: [UInt8], from: Int) -> Delimiter? {
         var at = from
         while let i = find(base, count, delimiter, from: at) {
-            let opensLine = i == 0 || (i >= 2 && base[i - 2] == cCR && base[i - 1] == cLF)
-            let end = i + delimiter.count
-            let closesLine = end + 1 < count
-                && ((base[end] == cCR && base[end + 1] == cLF)
-                    || closesBody(base, count, at: end))
-            if opensLine && closesLine { return i }
+            if i == 0 || (i >= 2 && base[i - 2] == cCR && base[i - 1] == cLF) {
+                let after = i + delimiter.count
+                let closes = after + 1 < count && base[after] == 0x2D && base[after + 1] == 0x2D
+                if let end = endOfLine(base, count, from: closes ? after + 2 : after),
+                   closes || base[end - 1] == cLF {
+                    return Delimiter(start: i, end: end, closes: closes)
+                }
+            }
             at = i + 1
         }
         return nil
     }
 
-    /// Whether the `--` that closes the body stands at `at`, with nothing after
-    /// it on its line but the spaces and tabs RFC 2046 allows as transport
-    /// padding. `--boundary--junk` closes nothing.
-    private static func closesBody(_ base: UnsafePointer<UInt8>, _ count: Int,
-                                   at: Int) -> Bool {
-        guard at + 1 < count, base[at] == 0x2D, base[at + 1] == 0x2D else { return false }
-        var i = at + 2
+    /// Past the line ending at `from`, or the end of the body, with nothing
+    /// before it but the spaces and tabs RFC 2046 allows as transport padding;
+    /// nil when anything else is there. `--boundary--junk` closes nothing.
+    private static func endOfLine(_ base: UnsafePointer<UInt8>, _ count: Int,
+                                  from: Int) -> Int? {
+        var i = from
         while i < count && (base[i] == 0x20 || base[i] == 0x09) { i += 1 }
-        return i == count || (i + 1 < count && base[i] == cCR && base[i + 1] == cLF)
+        if i == count { return i }
+        return i + 1 < count && base[i] == cCR && base[i + 1] == cLF ? i + 2 : nil
     }
 
     /// Where `needle` next appears at or after `from`.

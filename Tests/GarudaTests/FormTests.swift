@@ -267,6 +267,42 @@ struct FormTests {
             == "value\r\n--zz--junk")
     }
 
+    @Test func anyBoundaryMayBePadded() throws {
+        let client = formApp().test
+        let headers = [("content-type", "multipart/form-data; boundary=zz")]
+        func part(_ name: String, _ value: String, padding: String) -> String {
+            "--zz\(padding)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n"
+        }
+        // On the first boundary, and on one between two parts.
+        for (first, second) in [(" \t", ""), ("", " \t"), ("\t", " ")] {
+            let body = part("other", "o", padding: first)
+                + part("title", "value", padding: second) + "--zz--\r\n"
+            let sent = try client.post("/upload", body: Array(body.utf8), headers: headers)
+            #expect(try sent.json(Summary.self).title == "value")
+        }
+        // A line with more than padding after the boundary is content.
+        let body = part("title", "value", padding: "") + "--zz junk\r\n--zz--\r\n"
+        #expect(try client.post("/upload", body: Array(body.utf8), headers: headers)
+            .json(Summary.self).title == "value\r\n--zz junk")
+    }
+
+    @Test func aPartsHeadersEndBeforeTheNextBoundary() throws {
+        let client = formApp().test
+        let headers = [("content-type", "multipart/form-data; boundary=zz")]
+        let good = "--zz\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nvalue\r\n--zz--\r\n"
+        // No headers, no blank line after them, and nothing at all.
+        for bad in ["--zz\r\n\r\nfoo\r\n",
+                    "--zz\r\nContent-Disposition: form-data; name=\"a\"\r\n",
+                    "--zz\r\n"] {
+            let sent = try client.post("/upload", body: Array((bad + good).utf8), headers: headers)
+            #expect(sent.status == .badRequest)
+        }
+        // A part with headers and no content is still a part.
+        let empty = "--zz\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n--zz--\r\n"
+        #expect(try client.post("/upload", body: Array(empty.utf8), headers: headers)
+            .json(Summary.self).title == "")
+    }
+
     @Test func aMultipartBodyThatIsNotOneIs400() throws {
         let client = formApp().test
         let headers = [("content-type", "multipart/form-data; boundary=zz")]
