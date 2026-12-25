@@ -6,7 +6,7 @@ have been deleted rather than left where they would be read as its history.
 Nothing below them was ever published as Garuda.
 
 **Keeping this file.** A change someone using Garuda would notice gets a line
-under the version being prepared -- now [2.2.2](#222--unreleased) -- in the
+under the version being prepared -- now [2.2.3](#223--unreleased) -- in the
 commit that makes it. When a version is cut, its heading gets the date, and a
 new section for the next version goes above it.
 
@@ -75,7 +75,11 @@ nothing relevant.
 
 ---
 
-## 2.2.2 — unreleased
+## 2.2.3 — unreleased
+
+Nothing yet.
+
+## 2.2.2 — 2026-12-25
 
 - **Multipart is stricter about its framing.** A closing boundary followed by
   anything but padding on its line (`--boundary--junk`) no longer closes the
