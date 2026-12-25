@@ -74,6 +74,9 @@ public struct Multipart: RequestExtractor, Sendable {
         guard let boundary = boundary(of: contentType), !boundary.isEmpty else {
             throw MultipartError.noBoundary
         }
+        guard isValidBoundary(boundary) else {
+            throw MultipartError.malformed("the boundary is not one RFC 2046 allows")
+        }
         let parts = try request.withBody { body in
             try body.withUnsafeBufferPointer { bytes -> [MultipartPart] in
                 guard let base = bytes.baseAddress, bytes.count > 0 else {
@@ -88,6 +91,25 @@ public struct Multipart: RequestExtractor, Sendable {
     /// The `boundary=` parameter of a content type, quoted or not.
     static func boundary(of contentType: String) -> String? {
         headerParameter("boundary", in: Substring(contentType))
+    }
+
+    /// Whether RFC 2046 (section 5.1.1) allows this boundary: 1 to 70 of its
+    /// `bchars`, the last of them not a space. A boundary holding characters
+    /// that should have been quoted, such as `=`, is taken unquoted too,
+    /// because clients send them that way.
+    static func isValidBoundary(_ boundary: String) -> Bool {
+        let bytes = boundary.utf8
+        guard (1...70).contains(bytes.count), bytes.last != 0x20 else { return false }
+        return bytes.allSatisfy { byte in
+            switch byte {
+            case 0x30...0x39, 0x41...0x5A, 0x61...0x7A,  // 0-9 A-Z a-z
+                 0x27...0x29, 0x2B...0x2F,               // ' ( ) + , - . /
+                 0x3A, 0x3D, 0x3F, 0x5F, 0x20:           // : = ? _ space
+                return true
+            default:
+                return false
+            }
+        }
     }
 }
 
@@ -279,7 +301,8 @@ enum MultipartParser {
     /// Where a boundary delimiter that frames a line next appears at or after
     /// `from`. RFC 2046 gives the delimiter a line of its own: one that does
     /// not begin the body follows a CRLF, and every one is followed either by
-    /// a line ending or by the `--` that closes the body. The same bytes
+    /// a line ending or by the `--` that closes the body, which itself ends
+    /// the line or the body (see `closesBody`). The same bytes
     /// mid-line inside a part's content meet neither test, and are content: a
     /// file that happens to hold `--boundary--` within a line is stored whole
     /// rather than cut there. Content carrying the framing as well is the same
@@ -293,12 +316,23 @@ enum MultipartParser {
             let opensLine = i == 0 || (i >= 2 && base[i - 2] == cCR && base[i - 1] == cLF)
             let end = i + delimiter.count
             let closesLine = end + 1 < count
-                && ((base[end] == 0x2D && base[end + 1] == 0x2D)
-                    || (base[end] == cCR && base[end + 1] == cLF))
+                && ((base[end] == cCR && base[end + 1] == cLF)
+                    || closesBody(base, count, at: end))
             if opensLine && closesLine { return i }
             at = i + 1
         }
         return nil
+    }
+
+    /// Whether the `--` that closes the body stands at `at`, with nothing after
+    /// it on its line but the spaces and tabs RFC 2046 allows as transport
+    /// padding. `--boundary--junk` closes nothing.
+    private static func closesBody(_ base: UnsafePointer<UInt8>, _ count: Int,
+                                   at: Int) -> Bool {
+        guard at + 1 < count, base[at] == 0x2D, base[at + 1] == 0x2D else { return false }
+        var i = at + 2
+        while i < count && (base[i] == 0x20 || base[i] == 0x09) { i += 1 }
+        return i == count || (i + 1 < count && base[i] == cCR && base[i + 1] == cLF)
     }
 
     /// Where `needle` next appears at or after `from`.

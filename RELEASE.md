@@ -6,7 +6,7 @@ have been deleted rather than left where they would be read as its history.
 Nothing below them was ever published as Garuda.
 
 **Keeping this file.** A change someone using Garuda would notice gets a line
-under the version being prepared -- now [2.2.0](#220--unreleased) -- in the
+under the version being prepared -- now [2.2.2](#222--unreleased) -- in the
 commit that makes it. When a version is cut, its heading gets the date, and a
 new section for the next version goes above it.
 
@@ -74,6 +74,14 @@ expected, fails everywhere at once with an authentication error that names
 nothing relevant.
 
 ---
+
+## 2.2.2 — unreleased
+
+- **Multipart is stricter about its framing.** A closing boundary followed by
+  anything but padding on its line (`--boundary--junk`) no longer closes the
+  body, and a boundary RFC 2046 does not allow -- a character outside its set,
+  such as `@`, more than 70 of them, or a space at the end -- is a 400. Both
+  were accepted before.
 
 ## 2.2.1 — 2026-12-12
 

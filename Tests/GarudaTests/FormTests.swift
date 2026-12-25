@@ -230,6 +230,43 @@ struct FormTests {
             == "the content type is multipart/form-data with no boundary")
     }
 
+    @Test func aBoundaryRFC2046DoesNotAllowIs400() throws {
+        let client = formApp().test
+        func status(_ boundary: String, quoted: Bool) throws -> HTTPStatus {
+            let value = quoted ? "\"\(boundary)\"" : boundary
+            return try client.post(
+                "/upload", body: multipart(boundary: boundary, [field("title", "x")]),
+                headers: [("content-type", "multipart/form-data; boundary=\(value)")]).status
+        }
+        let longest = String(repeating: "b", count: 70)
+        for quoted in [false, true] {
+            #expect(try status("a@b", quoted: quoted) == .badRequest)
+            #expect(try status(longest + "b", quoted: quoted) == .badRequest)
+            #expect(try status(longest, quoted: quoted) == .ok)
+            #expect(try status("----=_Part_1.2", quoted: quoted) == .ok)
+        }
+        #expect(try status("ends in a space ", quoted: true) == .badRequest)
+        #expect(try status("aZ09'()+_,-./:=? b", quoted: true) == .ok)
+    }
+
+    @Test func theClosingBoundaryEndsItsLine() throws {
+        let client = formApp().test
+        let open = "--zz\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nvalue\r\n"
+        func post(_ rest: String) throws -> TestResponse {
+            try client.post("/upload", body: Array((open + rest).utf8),
+                            headers: [("content-type", "multipart/form-data; boundary=zz")])
+        }
+        for end in ["--zz--", "--zz--\r\n", "--zz-- \t\r\n", "--zz--\r\nan epilogue"] {
+            #expect(try post(end).json(Summary.self).title == "value")
+        }
+        for end in ["--zz--junk\r\n", "--zz--junk", "--zz-- junk\r\n", "--zz--\r", "--zz--\n"] {
+            #expect(try post(end).status == .badRequest)
+        }
+        // A line that only starts like the closing one is the part's content.
+        #expect(try post("--zz--junk\r\n--zz--\r\n").json(Summary.self).title
+            == "value\r\n--zz--junk")
+    }
+
     @Test func aMultipartBodyThatIsNotOneIs400() throws {
         let client = formApp().test
         let headers = [("content-type", "multipart/form-data; boundary=zz")]
