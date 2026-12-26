@@ -82,6 +82,11 @@ nothing relevant.
   published after a client had seen the head, and before the stream had
   subscribed, was not delivered to it. `EventSink.subscribe` is unchanged: it
   hears what is published after it is called.
+- **An HTTP/2 connection whose client has gone is always closed.** When the
+  last stream was cancelled -- reset, or in error -- and its handler finished
+  after the client had closed, nothing woke the connection's writer, and the
+  connection was kept for good. The same after the client's GOAWAY waited for
+  the keep-alive timeout.
 
 ## 2.2.3 — 2026-12-26
 

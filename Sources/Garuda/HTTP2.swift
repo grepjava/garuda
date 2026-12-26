@@ -849,7 +849,10 @@ final class H2Connection: @unchecked Sendable {
         s.started = true
         s.receiving = false
         lock.withLock { _ in
-            if starting { unstarted &-= 1 }
+            if starting {
+                unstarted &-= 1
+                wakeWriterIfLast()
+            }
             release(s)
         }
     }
@@ -1465,8 +1468,7 @@ final class H2Connection: @unchecked Sendable {
                 s.task = nil
                 channel.closeH2Locked(s, failed: channel.handlerFailed)
                 release(s)
-                tasks &-= 1
-                if tasks == 0 { idle.notifyOne() }
+                taskEnded()
             }
             return
         }
@@ -1482,10 +1484,7 @@ final class H2Connection: @unchecked Sendable {
                 ready.append(s)
                 wake.notifyOne()
             }
-            tasks &-= 1
-            // Signalled under the lock: once it is let go, the connection
-            // may be gone.
-            if tasks == 0 { idle.notifyOne() }
+            taskEnded()
             return false
         }
         guard direct else { return }
@@ -1496,8 +1495,7 @@ final class H2Connection: @unchecked Sendable {
             s.closed = true
             release(s)
             releaseRole(failed: !sent)
-            tasks &-= 1
-            if tasks == 0 { idle.notifyOne() }
+            taskEnded()
         }
     }
 
@@ -1585,6 +1583,25 @@ final class H2Connection: @unchecked Sendable {
     @inline(__always)
     func wakeWriter() {
         wake.notifyOne()
+    }
+
+    /// Under the lock, which is also where it signals: once that is let go,
+    /// the connection may be gone. A stream's task has ended.
+    @inline(__always)
+    func taskEnded() {
+        tasks &-= 1
+        guard tasks == 0 else { return }
+        idle.notifyOne()
+        wakeWriterIfLast()
+    }
+
+    /// Under the lock: a stream has gone, perhaps leaving nothing to write --
+    /// a cancelled one's answer is dropped. The writer of a connection that
+    /// is ending may be asleep waiting for just that, and nobody else is
+    /// left to wake it.
+    @inline(__always)
+    func wakeWriterIfLast() {
+        if tasks == 0 && (readerDone || goawaySent || peerGoneAway) { wake.notifyOne() }
     }
 
     // MARK: Other frames

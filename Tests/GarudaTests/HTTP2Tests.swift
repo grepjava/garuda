@@ -388,6 +388,58 @@ struct HTTP2Tests {
         #expect(try h2.get("/").status == .ok)
     }
 
+    /// A cancelled stream's answer is dropped, and its task may be the last
+    /// thing the connection was waiting for.
+    @Test(arguments: ["reset", "reopened"]) func aCancelledStreamsTaskEndsAConnectionItsClientHasLeft(
+        how: String
+    ) throws {
+        let started = Flag(), release = Flag(), app = Application()
+        app.get("/held") { _, response in
+            started.set()
+            // A reset does not cut this short.
+            await Runtime.blocking { while !release.isSet { nap(milliseconds: 2) } }
+            response.send(status: .ok)
+        }
+        let h2 = try app.test.http2()
+        h2.timeout = .seconds(5)
+        let id = try h2.request("GET", "/held")
+        while !started.isSet { nap(milliseconds: 1) }
+        if how == "reset" {
+            try h2.send(.rstStream, stream: id, payload: h2.uint32(8))
+        } else {
+            // HEADERS again on a stream whose request is over: a stream error.
+            h2.nextStream = id
+            _ = try h2.request("GET", "/held")
+        }
+        h2.close()
+        // Long enough for the writer to have looked and gone back to sleep.
+        nap(milliseconds: 100)
+        release.set()
+        #expect(h2.waitForClose())
+    }
+
+    /// After the client's GOAWAY the connection ends with its last stream,
+    /// a cancelled one or one reset before its request was whole included.
+    @Test(arguments: [true, false]) func aResetEndsAConnectionTheClientIsLeaving(whole: Bool) throws {
+        let started = Flag(), release = Flag(), app = Application()
+        app.post("/held") { _, response in
+            started.set()
+            await Runtime.blocking { while !release.isSet { nap(milliseconds: 2) } }
+            response.send(status: .ok)
+        }
+        let h2 = try app.test.http2()
+        // Well inside the keep-alive timeout, which would end it too.
+        h2.timeout = .seconds(2)
+        let id = try h2.request("POST", "/held", endStream: whole)
+        while whole && !started.isSet { nap(milliseconds: 1) }
+        try h2.send(.goaway, stream: 0, payload: h2.uint32(0) + h2.uint32(0))
+        nap(milliseconds: 50)
+        try h2.send(.rstStream, stream: id, payload: h2.uint32(8))
+        nap(milliseconds: 50)
+        release.set()
+        #expect(h2.waitForClose())
+    }
+
     /// CVE-2023-44487: streams opened and cancelled at once never reach the
     /// concurrency limit, so what is bounded is cancellations beyond answers.
     @Test func aFloodOfCancellationsIsToldToEnhanceItsCalm() throws {

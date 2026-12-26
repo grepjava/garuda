@@ -179,8 +179,7 @@ extension H2Connection {
             }
             channel.closeH2Locked(s, failed: abandoned)
             release(s)
-            tasks &-= 1
-            if tasks == 0 { idle.notifyOne() }
+            taskEnded()
             webSocketStreams &-= 1
             if webSocketStreams == 0 && goawayDeferred && !goawaySent { sendShutdownGoawayLocked() }
         }
