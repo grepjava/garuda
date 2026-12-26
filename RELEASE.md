@@ -6,7 +6,7 @@ have been deleted rather than left where they would be read as its history.
 Nothing below them was ever published as Garuda.
 
 **Keeping this file.** A change someone using Garuda would notice gets a line
-under the version being prepared -- now [2.2.4](#224--unreleased) -- in the
+under the version being prepared -- now [2.2.5](#225--unreleased) -- in the
 commit that makes it. When a version is cut, its heading gets the date, and a
 new section for the next version goes above it.
 
@@ -75,7 +75,9 @@ nothing relevant.
 
 ---
 
-## 2.2.4 — unreleased
+## 2.2.5 — unreleased
+
+## 2.2.4 — 2026-12-26
 
 - **`EventSink.forward` misses nothing once the stream has opened.** It starts
   from the last message published before the response's head went. A message
