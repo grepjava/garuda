@@ -93,6 +93,11 @@ nothing relevant.
   into it. A part whose headers do not end before the next boundary is a 400;
   its headers used to run on into the next part's, and the two became one.
 
+Known issue, in earlier versions too: a message published on a topic in the
+instant after an event stream's response head is sent, and before the stream
+has subscribed, is not delivered to that stream. It hears everything after
+that, and a client reconnecting with `Last-Event-ID` is sent what it missed.
+
 ## 2.2.2 — 2026-12-25
 
 - **Multipart is stricter about its framing.** A closing boundary followed by
