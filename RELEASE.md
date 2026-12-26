@@ -6,7 +6,7 @@ have been deleted rather than left where they would be read as its history.
 Nothing below them was ever published as Garuda.
 
 **Keeping this file.** A change someone using Garuda would notice gets a line
-under the version being prepared -- now [2.2.3](#223--unreleased) -- in the
+under the version being prepared -- now [2.2.4](#224--unreleased) -- in the
 commit that makes it. When a version is cut, its heading gets the date, and a
 new section for the next version goes above it.
 
@@ -75,7 +75,9 @@ nothing relevant.
 
 ---
 
-## 2.2.3 — unreleased
+## 2.2.4 — unreleased
+
+## 2.2.3 — 2026-12-26
 
 - **Needs Vega 1.1.2** (`from: "1.1.2"`). Under 1.1.1 on io_uring, a reload
   with `--reload` lost connections, and with `--unix` one worker took nearly
