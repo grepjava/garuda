@@ -451,7 +451,9 @@ take no claim: they copy a message and then check that the writer has not
 come round to it.
 
 The ring keeps what it has room for, not only what is unread, and that is
-what serves `Last-Event-ID` from any shard. Each shard has one thread that
+what serves `Last-Event-ID` from any shard. It also lets
+`EventSink.forward` start from before the response's head went, so nothing
+published while the stream was subscribing is lost. Each shard has one thread that
 sleeps on the ring and hands messages to its subscribers. A publisher wakes
 each sleeping shard once (a futex on Linux), so a burst costs one wake per
 shard. A subscriber's queue is bounded (`--broadcast-queue`), and what does

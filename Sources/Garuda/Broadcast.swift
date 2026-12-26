@@ -474,6 +474,12 @@ final class TopicBus: @unchecked Sendable {
         installed.withLock { $0 = bus.map { .on($0) } ?? .off }
     }
 
+    /// The number of the last message published, or nil with no ring.
+    static func last() -> BroadcastID? {
+        guard let bus = try? current() else { return nil }
+        return BroadcastID(gb_bus_next(bus.handle) &- 1)
+    }
+
     // MARK: Publishing and reading
 
     func publish(_ topic: String, event: String?, _ bytes: [UInt8]) throws(BroadcastError) -> BroadcastID {
@@ -705,13 +711,20 @@ extension EventSink {
     /// Subscribes the stream to `topics`. With `after` -- a reconnecting
     /// client's Last-Event-ID -- what was published since is delivered first.
     /// Its waits throw once the stream has ended.
+    ///
+    /// Without `after` it hears what is published from now on. The client
+    /// has had the response's head by now; `forward` starts from before it.
     public func subscribe(_ topics: Topic..., after: LastEventID = LastEventID(nil)) throws(BroadcastError) -> Subscription {
         try subscribe(topics, after: after)
     }
 
     public func subscribe(_ topics: [Topic], after: LastEventID = LastEventID(nil)) throws(BroadcastError) -> Subscription {
+        try subscribe(topics, after: after.broadcastID)
+    }
+
+    private func subscribe(_ topics: [Topic], after: BroadcastID?) throws(BroadcastError) -> Subscription {
         let channel = body.channel
-        return try TopicBus.current().subscribe(topics, after: after.broadcastID) { channel.isOpen }
+        return try TopicBus.current().subscribe(topics, after: after) { channel.isOpen }
     }
 
     /// Sends a published message as an event: its number as the `id`, its
@@ -720,8 +733,10 @@ extension EventSink {
         try await send(message.text, event: message.event, id: message.id.description)
     }
 
-    /// Sends every message published on `topics` as an event, until the
-    /// client goes away, when it throws. A reconnecting client's
+    /// Sends every message published on `topics` since the stream opened as
+    /// an event, until the client goes away, when it throws. That is from
+    /// before the head went, so a client that has seen its stream open is
+    /// sent everything published after that. A reconnecting client's
     /// Last-Event-ID, passed as `after`, has it sent what it missed first.
     ///
     /// A gap -- messages this stream will not be sent -- goes to `onMissed`,
@@ -729,7 +744,7 @@ extension EventSink {
     /// afresh whatever the messages were keeping current.
     public func forward(_ topics: Topic..., after: LastEventID = LastEventID(nil),
                         onMissed: (@Sendable (EventSink) async throws -> Void)? = nil) async throws {
-        let subscription = try subscribe(topics, after: after)
+        let subscription = try subscribe(topics, after: after.broadcastID ?? opened)
         defer { subscription.cancel() }
         while true {
             switch try await subscription.next() {

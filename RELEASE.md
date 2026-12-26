@@ -77,6 +77,12 @@ nothing relevant.
 
 ## 2.2.4 — unreleased
 
+- **`EventSink.forward` misses nothing once the stream has opened.** It starts
+  from the last message published before the response's head went. A message
+  published after a client had seen the head, and before the stream had
+  subscribed, was not delivered to it. `EventSink.subscribe` is unchanged: it
+  hears what is published after it is called.
+
 ## 2.2.3 — 2026-12-26
 
 - **Needs Vega 1.1.2** (`from: "1.1.2"`). Under 1.1.1 on io_uring, a reload

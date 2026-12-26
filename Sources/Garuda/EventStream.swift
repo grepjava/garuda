@@ -36,9 +36,13 @@ private let eventKeepAliveComment: [UInt8] = [0x3A, 0x0A, 0x0A]
 /// The events of one `text/event-stream` response.
 public final class EventSink: Sendable {
     public let body: ResponseBodyWriter
+    /// The last message published on any topic before the head could go,
+    /// for `forward` to start after. Nil with no ring.
+    let opened: BroadcastID?
 
-    init(_ body: ResponseBodyWriter, keepAlive: Duration?) {
+    init(_ body: ResponseBodyWriter, keepAlive: Duration?, opened: BroadcastID?) {
         self.body = body
+        self.opened = opened
         let channel = body.channel
         channel.keepAlive(every: keepAlive ?? channel.keepAliveDefault, comment: eventKeepAliveComment)
     }
@@ -142,8 +146,9 @@ public struct EventStream: ResponseConvertible {
         if !response.exchange.pointee.hasResponseHeader("cache-control") {
             response.addHeader("cache-control", "no-cache")
         }
+        let opened = TopicBus.last()
         try StreamingBody(status: status, contentType: "text/event-stream") { body in
-            let events = EventSink(body, keepAlive: keepAlive)
+            let events = EventSink(body, keepAlive: keepAlive, opened: opened)
             try await body.flush()
             try await produce(events)
         }.write(to: response)
@@ -158,8 +163,10 @@ extension Response {
         if !exchange.pointee.isStreamingAlready && !exchange.pointee.hasResponseHeader("cache-control") {
             addHeader("cache-control", "no-cache")
         }
+        // Before `stream`, which over HTTP/2 sends the head.
+        let opened = TopicBus.last()
         let body = stream(status: status, contentType: "text/event-stream")
-        let events = EventSink(body, keepAlive: keepAlive)
+        let events = EventSink(body, keepAlive: keepAlive, opened: opened)
         try? await body.flush()
         return events
     }

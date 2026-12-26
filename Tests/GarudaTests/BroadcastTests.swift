@@ -50,6 +50,44 @@ struct BroadcastTests {
         #expect(text == "event: said\nid: \(first)\ndata: one\n\nid: \(first.rawValue + 2)\ndata: two\n\n")
     }
 
+    /// The client may act on the head before the stream has subscribed: what
+    /// is published in between is the stream's all the same.
+    @Test(arguments: ["/value", "/started"]) func forwardMissesNothingSinceTheHeadWent(path: String) throws {
+        let room = topic("opening")
+        let app = Application()
+        app.get("/value") { () async -> EventStream in
+            EventStream { events in
+                try room.publish("at once")
+                try await events.forward(room)
+            }
+        }
+        app.get("/started") { _, response in
+            let events = await response.eventStream()
+            try room.publish("at once")
+            try await events.forward(room)
+        }
+        app.post("/publish") { () throws -> HTTPStatus in
+            try room.publish("later")
+            return .noContent
+        }
+        try room.publish("before the request")
+        let h2 = try app.test.http2()
+        h2.timeout = .seconds(5)
+        let id = try h2.request("GET", path)
+        var text = ""
+        func read(until needle: String) throws {
+            while !text.contains(needle) {
+                guard let f = try h2.nextFrame(where: { $0.stream == id && $0.type == 0 }) else { return }
+                text += String(decoding: f.payload, as: UTF8.self)
+            }
+        }
+        try read(until: "data: at once")
+        _ = try app.test.post("/publish")
+        try read(until: "data: later")
+        let data = text.split(separator: "\n").filter { $0.hasPrefix("data: ") }
+        #expect(data == ["data: at once", "data: later"])
+    }
+
     @Test func lastEventIDSendsWhatWasMissedFirst() throws {
         let room = topic("replay")
         let app = Application()
