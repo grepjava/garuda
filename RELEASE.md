@@ -80,6 +80,9 @@ nothing relevant.
 - **Needs Vega 1.1.2** (`from: "1.1.2"`). Under 1.1.1 on io_uring, a reload
   with `--reload` lost connections, and with `--unix` one worker took nearly
   all of them.
+- **Needs vega-db 0.3.2** (`.upToNextMinor(from: "0.3.2")`). Opening an SQLite
+  database crashed with a library that leaves initializing to its caller, as
+  some copies of `sqlite3.dll` on Windows do.
 - **Multipart parts are framed as RFC 2046 has them.** Spaces and tabs after
   any boundary are padding, not only after the closing one: a padded boundary
   between two parts was taken as content of the first, and the second was lost
