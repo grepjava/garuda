@@ -35,6 +35,29 @@ private func bodyClient(_ app: Application = bodyApp()) -> TestClient {
     return app.testClient(configuration: config)
 }
 
+/// Where a request that is to be held is sent from, and waited for, while the
+/// test sends others. Not from a `Task`: the test would have to await it, and
+/// so give up its thread, one of a pool with a thread per core that every test
+/// here blocks in turn. With few cores it could be longer getting one back than
+/// the held request has before it times out.
+private let aside = Runtime(workers: 1)
+
+private struct HeldRequest {
+    private let task: Task<String, any Error>
+
+    init(_ client: TestClient, _ path: String, headers: [(String, String)] = []) {
+        task = aside.spawn {
+            try await Runtime.blocking { () throws -> String in try client.get(path, headers: headers).text }
+        }
+    }
+
+    /// Its response's text, once it has been answered. Blocks.
+    func text() throws -> String {
+        let task = task
+        return try aside.block { () async throws -> String in try await task.value }
+    }
+}
+
 /// Holds the handlers that pass it until it is opened, and counts them in.
 private final class Gate: Sendable {
     private let inside = Atomic<Int>(0)
@@ -45,9 +68,11 @@ private final class Gate: Sendable {
         while !opened.load(ordering: .acquiring) { try await Runtime.sleep(for: .milliseconds(1)) }
     }
 
-    /// Waits until `n` handlers are being held.
-    func waitFor(_ n: Int) async throws {
-        while inside.load(ordering: .relaxed) < n { try await Task.sleep(for: .milliseconds(1)) }
+    /// Waits until `n` handlers are being held. Blocks.
+    func waitFor(_ n: Int) throws {
+        try aside.block { () async throws -> Void in
+            while self.inside.load(ordering: .relaxed) < n { try await Runtime.sleep(for: .milliseconds(1)) }
+        }
     }
 
     func open() { opened.store(true, ordering: .releasing) }
@@ -154,11 +179,11 @@ struct RequestLimitsTests {
 
     // MARK: Concurrency
 
-    @Test func onePastTheLimitIsAnswered503AndThePlaceComesBack() async throws {
+    @Test func onePastTheLimitIsAnswered503AndThePlaceComesBack() throws {
         let gate = Gate()
         let client = concurrencyApp(gate).test
-        let first = Task.detached { try client.get("/limited/slow", headers: authorized).text }
-        try await gate.waitFor(1)
+        let first = HeldRequest(client, "/limited/slow", headers: authorized)
+        try gate.waitFor(1)
 
         #expect(try client.get("/limited/slow", headers: authorized).status == 503)
         #expect(try client.get("/limited/quick", headers: authorized).status == 503)
@@ -168,7 +193,7 @@ struct RequestLimitsTests {
         #expect(try client.get("/free").text == "free")
 
         gate.open()
-        #expect(try await first.value == "done")
+        #expect(try first.text() == "done")
         #expect(try client.get("/limited/quick", headers: authorized).text == "quick")
         #expect(try client.get("/limited/slow", headers: authorized).text == "done")
     }
@@ -179,7 +204,7 @@ struct RequestLimitsTests {
         #expect(try client.get("/limited/quick", headers: authorized).text == "quick")
     }
 
-    @Test func aRouterMergedTwiceHasALimitInEachPlace() async throws {
+    @Test func aRouterMergedTwiceHasALimitInEachPlace() throws {
         let gate = Gate()
         let router = Router()
         router.concurrencyLimit(1) {
@@ -193,15 +218,15 @@ struct RequestLimitsTests {
         app.nest("/a", router)
         app.nest("/b", router)
         let client = app.test
-        let first = Task.detached { try client.get("/a/slow").text }
-        try await gate.waitFor(1)
+        let first = HeldRequest(client, "/a/slow")
+        try gate.waitFor(1)
         #expect(try client.get("/a/quick").status == 503)
         #expect(try client.get("/b/quick").text == "quick")
         gate.open()
-        #expect(try await first.value == "done")
+        #expect(try first.text() == "done")
     }
 
-    @Test func nestedLimitsAllApply() async throws {
+    @Test func nestedLimitsAllApply() throws {
         let gate = Gate()
         let app = Application()
         app.concurrencyLimit(2) {
@@ -217,16 +242,16 @@ struct RequestLimitsTests {
             }
         }
         let client = app.test
-        let inner = Task.detached { try client.get("/inner").text }
-        try await gate.waitFor(1)
-        let outer = Task.detached { try client.get("/outer").text }
-        try await gate.waitFor(2)
+        let inner = HeldRequest(client, "/inner")
+        try gate.waitFor(1)
+        let outer = HeldRequest(client, "/outer")
+        try gate.waitFor(2)
         // The outer scope is full with one of each; the inner, with one.
         #expect(try client.get("/outer").status == 503)
         #expect(try client.get("/inner").status == 503)
         gate.open()
-        #expect(try await inner.value == "inner")
-        #expect(try await outer.value == "outer")
+        #expect(try inner.text() == "inner")
+        #expect(try outer.text() == "outer")
     }
 
     @Test func placesUnderNestedLimitsAreAllOrNothing() {
