@@ -23,7 +23,7 @@ new section for the next version goes above it.
 - the protocol suites -- HTTP/2, HTTP/3, WebSocket, WebTransport, uploads --
   against clients built from h2 and aioquic, and `pgfuzz` under
   AddressSanitizer;
-- the build and `swift test` on Windows Server 2025, which is experimental.
+- the build and `swift test` on Windows Server 2022, which is experimental.
 
 The same runs nightly and on demand, with the fuzzer given ten minutes rather
 than one.
@@ -77,6 +77,9 @@ nothing relevant.
 
 ## 2.2.3 — unreleased
 
+- **Needs Vega 1.1.2** (`from: "1.1.2"`). Under 1.1.1 on io_uring, a reload
+  with `--reload` lost connections, and with `--unix` one worker took nearly
+  all of them.
 - **Multipart parts are framed as RFC 2046 has them.** Spaces and tabs after
   any boundary are padding, not only after the closing one: a padded boundary
   between two parts was taken as content of the first, and the second was lost
