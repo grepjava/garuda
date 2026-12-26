@@ -297,7 +297,9 @@ jobs:
 
   windows:
     name: windows · build and unit tests
-    runs-on: windows-2025
+    # Not windows-2025, which now has Visual Studio 2026: its C++ headers want
+    # Clang 22, and Swift 6.3's is older. This image has Visual Studio 2022.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: compnerd/gha-setup-swift@main
