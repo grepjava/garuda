@@ -258,6 +258,8 @@ final class H3Connection {
             // better than discovering it a message in.
             body.writeVarint(HTTP3Setting.webTransportMaxSessions)
             body.writeVarint(UInt64(wtMaxSessions))
+            body.writeVarint(HTTP3Setting.enableWebTransport)
+            body.writeVarint(1)
             datagramPayload = min(quic.maxDatagramPayload, wtDatagramCeiling)
         }
         out.writeVarint(HTTP3StreamType.control)

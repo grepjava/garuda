@@ -227,6 +227,7 @@ struct HTTP3WebTransportTests {
             #expect(settings[0x08] == 1)
             #expect(settings[0x33] == 1)
             #expect(settings[0xC671_706A] == 16)
+            #expect(settings[0x2B60_3742] == 1)
             #expect(try await client.session(0, "/wt").status == 200)
 
             // A bidirectional stream, answered on itself.
